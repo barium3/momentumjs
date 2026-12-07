@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - 'codex/windows-1.1.2'
+      - 'codex/release-1.2.0'
 
 permissions:
   contents: read
@@ -13,7 +13,7 @@ jobs:
   build:
     runs-on: windows-2022
     timeout-minutes: 90
-    environment: windows-build-1.1.2
+    environment: windows-build-1.2.0
     defaults:
       run:
         shell: pwsh
