@@ -45,22 +45,26 @@ jobs:
           AE_SDK_PART_18: ${{ secrets.AE_SDK_PART_18 }}
           AE_SDK_PART_19: ${{ secrets.AE_SDK_PART_19 }}
           AE_SDK_PART_20: ${{ secrets.AE_SDK_PART_20 }}
+        shell: python
+        timeout-minutes: 5
         run: |
-          $sdk = Join-Path $env:RUNNER_TEMP ae-sdk
-          $archive = Join-Path $env:RUNNER_TEMP ae-sdk.tar.xz
-          New-Item -ItemType Directory -Path $sdk | Out-Null
-          $file = [IO.File]::Create($archive)
-          try {
-            foreach ($part in (Get-ChildItem Env:AE_SDK_PART_* | Sort-Object Name)) {
-              $bytes = [Convert]::FromBase64String($part.Value)
-              $file.Write($bytes, 0, $bytes.Length)
-            }
-          } finally { $file.Dispose() }
-          if ((Get-FileHash $archive).Hash -ne '0d45176d7202fd39286c2fa91320b2753a6fbd19a2c1ed555113b22a6520fda2') { throw 'Unexpected SDK build inputs.' }
-          tar.exe -xf $archive -C $sdk
-          if ($LASTEXITCODE) { throw 'AE SDK extraction failed.' }
-          Remove-Item -LiteralPath $archive
-          "AE_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+          import base64
+          import hashlib
+          import io
+          import os
+          from pathlib import Path
+          import tarfile
+
+          data = b"".join(base64.b64decode(os.environ[key], validate=True)
+                          for key in sorted(os.environ) if key.startswith("AE_SDK_PART_"))
+          if hashlib.sha256(data).hexdigest() != "0d45176d7202fd39286c2fa91320b2753a6fbd19a2c1ed555113b22a6520fda2":
+              raise ValueError("Unexpected SDK build inputs")
+          sdk = Path(os.environ["RUNNER_TEMP"]) / "ae-sdk"
+          sdk.mkdir()
+          with tarfile.open(fileobj=io.BytesIO(data), mode="r:xz") as archive:
+              archive.extractall(sdk, filter="data")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"AE_SDK_ROOT={sdk}", file=env)
 
       - name: Install the pinned CUDA compiler
         run: |
