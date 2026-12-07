@@ -78,7 +78,7 @@ jobs:
           foreach ($p in $packages) {
             $name, $version, $hash = $p
             $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
-            $url = "https://developer.download.nvidia.com/compute/cuda/redist/$name/$name-windows-x86_64-$version-archive.zip"
+            $url = "https://developer.download.nvidia.com/compute/cuda/redist/$name/windows-x86_64/$name-windows-x86_64-$version-archive.zip"
             curl.exe -fsSL --retry 3 $url -o $archive
             if ($LASTEXITCODE -or (Get-FileHash $archive).Hash -ne $hash) { throw "CUDA download failed: $name" }
             tar.exe -xf $archive --strip-components 1 -C $cuda
