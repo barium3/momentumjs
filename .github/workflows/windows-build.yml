@@ -18,13 +18,12 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         with:
           persist-credentials: false
 
-      - name: Prepare the private After Effects SDK
+      - name: Prepare the October 2021 Windows After Effects SDK
         env:
-          AE_SDK_URL: ${{ secrets.AE_SDK_URL }}
           AE_SDK_PART_00: ${{ secrets.AE_SDK_PART_00 }}
           AE_SDK_PART_01: ${{ secrets.AE_SDK_PART_01 }}
           AE_SDK_PART_02: ${{ secrets.AE_SDK_PART_02 }}
@@ -34,43 +33,22 @@ jobs:
           AE_SDK_PART_06: ${{ secrets.AE_SDK_PART_06 }}
           AE_SDK_PART_07: ${{ secrets.AE_SDK_PART_07 }}
           AE_SDK_PART_08: ${{ secrets.AE_SDK_PART_08 }}
-          AE_SDK_PART_09: ${{ secrets.AE_SDK_PART_09 }}
-          AE_SDK_PART_10: ${{ secrets.AE_SDK_PART_10 }}
-          AE_SDK_PART_11: ${{ secrets.AE_SDK_PART_11 }}
-          AE_SDK_PART_12: ${{ secrets.AE_SDK_PART_12 }}
-          AE_SDK_PART_13: ${{ secrets.AE_SDK_PART_13 }}
-          AE_SDK_PART_14: ${{ secrets.AE_SDK_PART_14 }}
-          AE_SDK_PART_15: ${{ secrets.AE_SDK_PART_15 }}
-          AE_SDK_PART_16: ${{ secrets.AE_SDK_PART_16 }}
-          AE_SDK_PART_17: ${{ secrets.AE_SDK_PART_17 }}
-          AE_SDK_PART_18: ${{ secrets.AE_SDK_PART_18 }}
         run: |
           $sdk = Join-Path $env:RUNNER_TEMP ae-sdk
-          $archive = Join-Path $env:RUNNER_TEMP ae-sdk.archive
+          $archive = Join-Path $env:RUNNER_TEMP ae-sdk.tar.xz
           New-Item -ItemType Directory -Path $sdk | Out-Null
-          if ($env:AE_SDK_URL) {
-            Invoke-WebRequest -Uri $env:AE_SDK_URL -OutFile $archive
-          } else {
-            $parts = @(Get-ChildItem Env:AE_SDK_PART_* | Sort-Object Name)
-            if (!$parts.Count -or ($parts | Where-Object { !$_.Value })) {
-              throw 'Configure the AE SDK in the build environment.'
+          $file = [IO.File]::Create($archive)
+          try {
+            foreach ($part in (Get-ChildItem Env:AE_SDK_PART_* | Sort-Object Name)) {
+              $bytes = [Convert]::FromBase64String($part.Value)
+              $file.Write($bytes, 0, $bytes.Length)
             }
-            $file = [IO.File]::Create($archive)
-            try {
-              foreach ($part in $parts) {
-                $bytes = [Convert]::FromBase64String($part.Value)
-                $file.Write($bytes, 0, $bytes.Length)
-              }
-            } finally { $file.Dispose() }
-          }
+          } finally { $file.Dispose() }
+          if ((Get-FileHash $archive).Hash -ne 'f7d6af35fb7de4c532ece87a55ff281c42fb00d217b16047cd7fcd860b1cd333') { throw 'Unexpected SDK build inputs.' }
           tar.exe -xf $archive -C $sdk
           if ($LASTEXITCODE) { throw 'AE SDK extraction failed.' }
           Remove-Item -LiteralPath $archive
-          $tool = Get-ChildItem $sdk -Recurse -File -Filter PiPLtool.exe | Select-Object -First 1
-          if (!$tool) { throw 'Expected an extracted AE SDK with Examples/Resources/PiPLtool.exe.' }
-          $sdkRoot = $tool.Directory.Parent.Parent.FullName
-          if (!(Test-Path "$sdkRoot/Examples/Headers/AE_Effect.h")) { throw 'Missing AE SDK headers.' }
-          "AE_SDK_ROOT=$sdkRoot" >> $env:GITHUB_ENV
+          "AE_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
 
       - name: Install the pinned CUDA compiler
         run: |
@@ -119,6 +97,9 @@ jobs:
           ctest --preset windows-release
           if ($LASTEXITCODE) { throw 'Windows tests failed.' }
           ./scripts/package-windows-artifact.ps1 -Configuration Release
+          "After Effects SDK: Windows - Oct 2021 (AE 2022)" >> dist/windows/Release/BUILD-INFO.txt
+          "SDK ZIP SHA-256: 890b0883db17d81b72665a11f53ad25396116d183a7780bc3dc1f2527b0d8189" >> dist/windows/Release/BUILD-INFO.txt
+          "Source commit: ${{ github.sha }}" >> dist/windows/Release/BUILD-INFO.txt
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
