@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Prepare the October 2021 Windows After Effects SDK
+      - name: Prepare the 25.6 Windows After Effects SDK
         env:
           AE_SDK_PART_00: ${{ secrets.AE_SDK_PART_00 }}
           AE_SDK_PART_01: ${{ secrets.AE_SDK_PART_01 }}
@@ -33,6 +33,18 @@ jobs:
           AE_SDK_PART_06: ${{ secrets.AE_SDK_PART_06 }}
           AE_SDK_PART_07: ${{ secrets.AE_SDK_PART_07 }}
           AE_SDK_PART_08: ${{ secrets.AE_SDK_PART_08 }}
+          AE_SDK_PART_09: ${{ secrets.AE_SDK_PART_09 }}
+          AE_SDK_PART_10: ${{ secrets.AE_SDK_PART_10 }}
+          AE_SDK_PART_11: ${{ secrets.AE_SDK_PART_11 }}
+          AE_SDK_PART_12: ${{ secrets.AE_SDK_PART_12 }}
+          AE_SDK_PART_13: ${{ secrets.AE_SDK_PART_13 }}
+          AE_SDK_PART_14: ${{ secrets.AE_SDK_PART_14 }}
+          AE_SDK_PART_15: ${{ secrets.AE_SDK_PART_15 }}
+          AE_SDK_PART_16: ${{ secrets.AE_SDK_PART_16 }}
+          AE_SDK_PART_17: ${{ secrets.AE_SDK_PART_17 }}
+          AE_SDK_PART_18: ${{ secrets.AE_SDK_PART_18 }}
+          AE_SDK_PART_19: ${{ secrets.AE_SDK_PART_19 }}
+          AE_SDK_PART_20: ${{ secrets.AE_SDK_PART_20 }}
         run: |
           $sdk = Join-Path $env:RUNNER_TEMP ae-sdk
           $archive = Join-Path $env:RUNNER_TEMP ae-sdk.tar.xz
@@ -44,7 +56,7 @@ jobs:
               $file.Write($bytes, 0, $bytes.Length)
             }
           } finally { $file.Dispose() }
-          if ((Get-FileHash $archive).Hash -ne 'f7d6af35fb7de4c532ece87a55ff281c42fb00d217b16047cd7fcd860b1cd333') { throw 'Unexpected SDK build inputs.' }
+          if ((Get-FileHash $archive).Hash -ne '0d45176d7202fd39286c2fa91320b2753a6fbd19a2c1ed555113b22a6520fda2') { throw 'Unexpected SDK build inputs.' }
           tar.exe -xf $archive -C $sdk
           if ($LASTEXITCODE) { throw 'AE SDK extraction failed.' }
           Remove-Item -LiteralPath $archive
@@ -94,11 +106,12 @@ jobs:
         run: |
           cmd.exe /d /c "call `"$env:VS_DEV_CMD`" -no_logo -arch=x64 -host_arch=x64 && cmake --build --preset windows-release --parallel 4"
           if ($LASTEXITCODE) { throw 'Windows compilation failed.' }
-          ctest --preset windows-release
+          # The hosted VM has no physical CUDA or OpenCL GPU.
+          ctest --preset windows-release -E '^momentum_windows_(cuda_kernel_load|opencl_kernel_compile)$'
           if ($LASTEXITCODE) { throw 'Windows tests failed.' }
           ./scripts/package-windows-artifact.ps1 -Configuration Release
-          "After Effects SDK: Windows - Oct 2021 (AE 2022)" >> dist/windows/Release/BUILD-INFO.txt
-          "SDK ZIP SHA-256: 890b0883db17d81b72665a11f53ad25396116d183a7780bc3dc1f2527b0d8189" >> dist/windows/Release/BUILD-INFO.txt
+          "After Effects SDK: Windows 25.6 build 61" >> dist/windows/Release/BUILD-INFO.txt
+          "SDK ZIP SHA-256: 3d3a39175a09d07f6f9734284636f9eadce968b05161650e3cba097a95905330" >> dist/windows/Release/BUILD-INFO.txt
           "Source commit: ${{ github.sha }}" >> dist/windows/Release/BUILD-INFO.txt
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
