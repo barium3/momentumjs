@@ -19,9 +19,62 @@ window.compilerAssetCollectionPass = (function () {
     list.push(value);
   }
 
+  // Resolve common asset expressions without running sketch code in CEP. A name
+  // that is declared twice (including a shadowing parameter) stays dynamic.
+  function pathReader(program) {
+    var names = new Map();
+    var cache = new Map();
+    function declare(pattern, init) {
+      var bindings = [];
+      window.compilerGlobalBindingsPass.collectNamesFromPattern(pattern, bindings);
+      for (var name of bindings) names.set(name, names.has(name) ? null : init);
+    }
+    window.compilerAst.walk(program, function (node) {
+      if (node.type === "VariableDeclaration") {
+        for (var item of node.declarations) {
+          declare(item.id, node.kind === "const" && item.id.type === "Identifier" ? item.init : null);
+        }
+      } else if (node.params) {
+        declare(node.id, null);
+        for (var param of node.params) declare(param, null);
+      } else if (node.type === "CatchClause" || node.type === "ClassDeclaration" || node.type === "ClassExpression") {
+        declare(node.param || node.id, null);
+      }
+    });
+    function read(node) {
+      if (!node) return null;
+      if (node.type === "Literal") return typeof node.value === "string" ? node.value : null;
+      if (node.type === "Identifier") {
+        if (!cache.has(node.name)) {
+          cache.set(node.name, null);
+          cache.set(node.name, read(names.get(node.name)));
+        }
+        return cache.get(node.name);
+      }
+      if (node.type === "BinaryExpression" && node.operator === "+") {
+        var left = read(node.left);
+        var right = read(node.right);
+        return left !== null && right !== null && left.length + right.length <= 32767 ? left + right : null;
+      }
+      if (node.type === "TemplateLiteral") {
+        var text = node.quasis[0].value.cooked;
+        for (var i = 0; i < node.expressions.length; i++) {
+          var part = read(node.expressions[i]);
+          if (part === null) return null;
+          text += part + node.quasis[i + 1].value.cooked;
+          if (text.length > 32767) return null;
+        }
+        return text;
+      }
+      return null;
+    }
+    return read;
+  }
+
   function collect(program) {
     var assets = ensureAssetCollection();
     if (!program) return assets;
+    var readPath = pathReader(program);
 
     window.compilerAst.walk(program, function (node) {
       if (!node || node.type !== "CallExpression") {
@@ -47,9 +100,7 @@ window.compilerAssetCollectionPass = (function () {
         return;
       }
 
-      var value = window.compilerAst.getStringLiteralValue(
-        node.arguments && node.arguments[0],
-      );
+      var value = readPath(node.arguments && node.arguments[0]);
       if (!value) return;
 
       if (funcName === "loadImage") {

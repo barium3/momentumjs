@@ -36,6 +36,12 @@ require_dir "${X86_PLUGIN_DIR}"
 require_dir "${ARM64_PLUGIN_DIR}"
 require_file "${X86_PLUGIN_DIR}/${MAIN_BINARY_REL}"
 require_file "${ARM64_PLUGIN_DIR}/${MAIN_BINARY_REL}"
+X86_HELPER="$(dirname "${X86_PLUGIN_DIR}")/MomentumAnalysis"
+ARM64_HELPER="$(dirname "${ARM64_PLUGIN_DIR}")/MomentumAnalysis"
+UNIVERSAL_HELPER="$(dirname "${UNIVERSAL_PLUGIN_DIR}")/MomentumAnalysis"
+require_file "${X86_HELPER}"
+require_file "${ARM64_HELPER}"
+
 X86_FRAMEWORK_LIST="$(list_frameworks "${X86_PLUGIN_DIR}/${FRAMEWORKS_REL}")"
 ARM64_FRAMEWORK_LIST="$(list_frameworks "${ARM64_PLUGIN_DIR}/${FRAMEWORKS_REL}")"
 
@@ -51,6 +57,8 @@ fi
 rm -rf "${UNIVERSAL_PLUGIN_DIR}"
 mkdir -p "$(dirname "${UNIVERSAL_PLUGIN_DIR}")"
 cp -R "${X86_PLUGIN_DIR}" "${UNIVERSAL_PLUGIN_DIR}"
+lipo -create "${X86_HELPER}" "${ARM64_HELPER}" -output "${UNIVERSAL_HELPER}"
+codesign --force --sign - "${UNIVERSAL_HELPER}"
 
 lipo -create \
   "${X86_PLUGIN_DIR}/${MAIN_BINARY_REL}" \

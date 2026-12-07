@@ -869,23 +869,19 @@ bool Build(
     }
 
     if (command.type == "point") {
-      if (!command.hasStroke) {
+      if (!command.hasStroke || !std::isfinite(command.strokeWeight) || command.strokeWeight <= 0) {
         continue;
       }
       double x = ResolveScalarSpec(command.x, output);
       double y = ResolveScalarSpec(command.y, output);
       ApplyTransform(command.transform, x, y, &x, &y);
-      const double halfWidth = std::max(0.5, command.strokeWeight * ApproximateTransformScale(command.transform) * 0.5);
       const std::size_t fillStart = plan.fillTriangles.size();
       const std::size_t edgeStart = plan.boundaryEdges.size();
       std::size_t strokeStart = 0;
       std::size_t strokeEdgeStart = 0;
-      geometry::AddPointStroke(
-        std::make_pair(x, y),
-        halfWidth,
-        command.strokeCap,
-        command.stroke,
-        &plan
+      geometry::AddPathStroke(
+        {geometry::FlattenedPath{{{x,y}},false,false}},
+        command.strokeWeight*0.5,command.strokeCap,command.strokeJoin,command.stroke,&plan,command.transform
       );
       MoveStrokeGeometry(fillStart, edgeStart, &plan, &strokeStart, &strokeEdgeStart);
       AppendStrokeBatch(
@@ -904,7 +900,7 @@ bool Build(
     }
 
     if (command.type == "line") {
-      if (!command.hasStroke) {
+      if (!command.hasStroke || !std::isfinite(command.strokeWeight) || command.strokeWeight <= 0) {
         continue;
       }
       double x1 = ResolveScalarSpec(command.x1, output);
@@ -914,19 +910,13 @@ bool Build(
       ApplyTransform(command.transform, x1, y1, &x1, &y1);
       ApplyTransform(command.transform, x2, y2, &x2, &y2);
 
-      const double halfWidth = std::max(0.5, command.strokeWeight * ApproximateTransformScale(command.transform) * 0.5);
       const std::size_t fillStart = plan.fillTriangles.size();
       const std::size_t edgeStart = plan.boundaryEdges.size();
       std::size_t strokeStart = 0;
       std::size_t strokeEdgeStart = 0;
-      geometry::AddPolylineStroke(
-        {std::make_pair(x1, y1), std::make_pair(x2, y2)},
-        false,
-        halfWidth,
-        command.strokeCap,
-        command.strokeJoin,
-        command.stroke,
-        &plan
+      geometry::AddPathStroke(
+        {geometry::FlattenedPath{{{x1,y1},{x2,y2}},false,false}},
+        command.strokeWeight*0.5,command.strokeCap,command.strokeJoin,command.stroke,&plan,command.transform
       );
       MoveStrokeGeometry(fillStart, edgeStart, &plan, &strokeStart, &strokeEdgeStart);
       AppendStrokeBatch(
@@ -1280,38 +1270,34 @@ bool Build(
           return true;
         }
 
-        // The common p5 primitives (rect, ellipse, triangle, quad and simple
-        // beginShape polygons) are single-contour paths. Execute them through
-        // the mature analytic-triangle pipeline; reserve the non-zero winding
-        // path kernel for compound paths that actually contain holes. Besides
-        // being cheaper, this avoids making every ordinary shape depend on the
-        // more complex contour-buffer path.
-        if (holes.empty()) {
+        // Simple contours keep the triangle fast path. Self intersections and
+        // degenerate/complex outlines use non-zero winding, never a failed or
+        // partial ear-clipping mesh.
+        if (holes.empty() && geometry::IsSimplePolygon(outer)) {
           std::vector<std::pair<double, double>> simpleOuter = outer;
           if (simpleOuter.size() >= 2 &&
               geometry::SamePoint(simpleOuter.front(), simpleOuter.back())) {
             simpleOuter.pop_back();
           }
           std::vector<std::array<std::pair<double, double>, 3>> triangles;
-          if (!geometry::Triangulate(simpleOuter, &triangles)) {
-            return false;
+          if (geometry::Triangulate(simpleOuter, &triangles)) {
+            for (std::size_t triangleIndex = 0;
+                 triangleIndex < triangles.size();
+                 ++triangleIndex) {
+              geometry::AddTriangle(
+                triangles[triangleIndex][0],
+                triangles[triangleIndex][1],
+                triangles[triangleIndex][2],
+                command.fill,
+                &plan
+              );
+            }
+            geometry::AddBoundary(simpleOuter, &plan);
+            hasOuter = false;
+            outer.clear();
+            holes.clear();
+            return true;
           }
-          for (std::size_t triangleIndex = 0;
-               triangleIndex < triangles.size();
-               ++triangleIndex) {
-            geometry::AddTriangle(
-              triangles[triangleIndex][0],
-              triangles[triangleIndex][1],
-              triangles[triangleIndex][2],
-              command.fill,
-              &plan
-            );
-          }
-          geometry::AddBoundary(simpleOuter, &plan);
-          hasOuter = false;
-          outer.clear();
-          holes.clear();
-          return true;
         }
 
         auto appendContour = [&](const std::vector<std::pair<double, double>>& source) -> bool {
@@ -1464,23 +1450,24 @@ bool Build(
       }
     }
 
+    AppendPathFillBatch(
+      pathFillStart, plan.pathFills.size(), command.blendMode, command.eraseFill,
+      static_cast<float>(command.eraseFillStrength), currentClipImageId, currentAnalyticClip, &plan
+    );
     const std::size_t strokeFillStart = plan.fillTriangles.size();
     const std::size_t strokeEdgeSeedStart = plan.boundaryEdges.size();
     if (command.hasStroke) {
-      for (std::size_t subpathIndex = 0; subpathIndex < flattenedSubpaths.size(); ++subpathIndex) {
-        const geometry::FlattenedPath& flattened = flattenedSubpaths[subpathIndex];
-        const double strokeHalfWidth =
-          std::max(0.5, command.strokeWeight * ApproximateTransformScale(command.transform) * 0.5);
-        geometry::AddPolylineStroke(
-          flattened.vertices,
-          flattened.closed,
-          strokeHalfWidth,
-          command.strokeCap,
-          command.strokeJoin,
-          command.stroke,
-          &plan
-        );
-      }
+      const double strokeHalfWidth =
+        command.strokeWeight * 0.5;
+      geometry::AddPathStroke(
+        flattenedSubpaths,
+        strokeHalfWidth,
+        command.strokeCap,
+        command.strokeJoin,
+        command.stroke,
+        &plan,
+        command.transform
+      );
     }
 
     if (command.hasStroke) {
@@ -1506,16 +1493,6 @@ bool Build(
         &plan
       );
     }
-    AppendPathFillBatch(
-      pathFillStart,
-      plan.pathFills.size(),
-      command.blendMode,
-      command.eraseFill,
-      static_cast<float>(command.eraseFillStrength),
-      currentClipImageId,
-      currentAnalyticClip,
-      &plan
-    );
   }
 
   *outPlan = plan;

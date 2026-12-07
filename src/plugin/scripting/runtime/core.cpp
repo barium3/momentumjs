@@ -1,7 +1,11 @@
+#include "controllers/state_hash.h"
+#include "controllers/getter_binding.h"
+#include "controllers/getter_native.h"
 #include "scripting/runtime/core.h"
 #include "scripting/runtime/internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -21,18 +25,21 @@
 #include "scripting/runtime/frame_cache.h"
 #include "scripting/runtime/loop_control.h"
 #include "host/code/timeline.h"
+#include "host/code/snapshot.h"
 #include "host/parameter_layout.h"
 #include "rendering/bitmap/planning/planner.h"
 #include "rendering/bitmap/backends/gpu/renderer.h"
 #include "rendering/bitmap/resources/cache.h"
 #include "controllers/schema.h"
+#include "scripting/runtime/frame_sequence.h"
 #include "rendering/software/rasterizer.h"
 
 namespace momentum {
 
 thread_local JsHostRuntime* g_activeRuntime = NULL;
 thread_local const RuntimeSketchBundle* g_activeRuntimeDocument = NULL;
-thread_local const std::vector<ControllerPoolState>* g_activeControllerTimeline = NULL;
+using ControllerTimeline = FrameSequence<std::shared_ptr<const ControllerPoolState>>;
+thread_local const ControllerTimeline* g_activeControllerTimeline = NULL;
 
 class ScopedRuntimeDocument final {
  public:
@@ -51,7 +58,7 @@ class ScopedRuntimeDocument final {
 
 class ScopedControllerTimeline final {
  public:
-  explicit ScopedControllerTimeline(const std::vector<ControllerPoolState>* timeline)
+  explicit ScopedControllerTimeline(const ControllerTimeline* timeline)
     : previous_(g_activeControllerTimeline) {
     g_activeControllerTimeline = timeline;
   }
@@ -61,7 +68,7 @@ class ScopedControllerTimeline final {
   }
 
  private:
-  const std::vector<ControllerPoolState>* previous_ = NULL;
+  const ControllerTimeline* previous_ = NULL;
 };
 
 class ScopedActiveRuntime final {
@@ -131,23 +138,50 @@ double ExpandDownsampledPointCoordinate(
 
 struct EffectRuntimeState {
   std::recursive_mutex mutex;
+  // A nested AE source checkout can wait for AE's GPU device. Never let a
+  // second render wait on this mutex while AE may hold that device for it.
+  std::atomic<bool> hasPixelGetter{false};
   RuntimeSketchBundle document;
   bool hasDocument = false;
-  std::vector<ControllerPoolState> controllerTimeline;
-  std::vector<std::uint64_t> controllerTimelinePrefixHashes;
+  ControllerTimeline controllerTimeline;
+  FrameSequence<std::uint64_t> controllerTimelinePrefixHashes;
   std::vector<PF_ParamIndex> controllerDependencyParamIndices;
   std::vector<PF_State> controllerDependencyStates;
   bool hasControllerDependencyStates = false;
+  std::string controllerGetterRevision;
+  std::string controllerTimelineDocument;
   std::string controllerTimelineHash;
   double controllerTimelineFrameRate = 0.0;
   long controllerTimelineTargetFrame = -1;
   bool hasControllerTimeline = false;
   CachedSketchState sketch;
-  std::unordered_map<long, bitmap::BitmapDrawPlan> bitmapFramePlans;
-  std::vector<long> bitmapFramePlanOrder;
   std::set<long> independentSurfaceFrames;
   std::string syncedControllerUiHash;
 };
+
+bool DocumentHasPixelGetter(const RuntimeSketchBundle& document) {
+  for (int slot = 0; slot < kControllerSlotCount; ++slot) {
+    if (ResolveControllerSlotKind(document, slot) == RuntimeControllerSlotKind::kPixelGetter) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool LockBitmapRenderState(
+  EffectRuntimeState& state,
+  std::unique_lock<std::recursive_mutex>* lock,
+  std::string* errorMessage,
+  BitmapPlanningPhase phase = BitmapPlanningPhase::kRender
+) {
+  if (!lock) return false;
+  if (!LockBitmapPlanningState(*lock,
+        state.hasPixelGetter.load(std::memory_order_acquire), phase)) {
+    if (errorMessage) *errorMessage = "pixel-getter-render-busy";
+    return false;
+  }
+  return true;
+}
 
 std::mutex gEffectRuntimeStatesMutex;
 std::unordered_map<EffectRuntimeKey, std::shared_ptr<EffectRuntimeState>> gEffectRuntimeStates;
@@ -238,33 +272,8 @@ void ClearCachedBitmapFramePlansByKey(std::uint64_t cacheKey) {
     return;
   }
   const std::lock_guard<std::recursive_mutex> lock(state->mutex);
-  state->bitmapFramePlans.clear();
-  state->bitmapFramePlanOrder.clear();
+  state->sketch.history.ClearPlans();
   state->independentSurfaceFrames.clear();
-}
-
-void RemoveFramesFromOrder(std::vector<long>* order, long frameThreshold) {
-  if (!order) {
-    return;
-  }
-  order->erase(
-    std::remove_if(
-      order->begin(),
-      order->end(),
-      [frameThreshold](long frame) { return frame >= frameThreshold; }
-    ),
-    order->end()
-  );
-}
-
-void MergeFrameOrder(std::vector<long>* order, const std::vector<long>& preserved) {
-  if (!order || preserved.empty()) {
-    return;
-  }
-
-  order->insert(order->end(), preserved.begin(), preserved.end());
-  std::sort(order->begin(), order->end());
-  order->erase(std::unique(order->begin(), order->end()), order->end());
 }
 
 void InvalidateCachedHistoryFromFrame(
@@ -276,22 +285,7 @@ void InvalidateCachedHistoryFromFrame(
     return;
   }
 
-  for (auto it = cache->exactSnapshots.begin(); it != cache->exactSnapshots.end();) {
-    if (it->first >= frameThreshold) {
-      it = cache->exactSnapshots.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  RemoveFramesFromOrder(&cache->exactSnapshotOrder, frameThreshold);
-
-  for (auto it = cache->frameScenes.begin(); it != cache->frameScenes.end();) {
-    if (it->first >= frameThreshold) {
-      it = cache->frameScenes.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  cache->history.EraseFrom(frameThreshold);
   for (auto it = cache->frameControllerTimelineHashes.begin();
        it != cache->frameControllerTimelineHashes.end();) {
     if (it->first >= frameThreshold) {
@@ -305,29 +299,6 @@ void InvalidateCachedHistoryFromFrame(
   bitmap::gpu::ClearCache(cacheKey);
 }
 
-std::string BuildControllerStateHash(const ControllerPoolState& state) {
-  std::ostringstream stream;
-  stream << std::fixed << std::setprecision(17);
-  for (const ControllerSliderValue& slider : state.sliders) {
-    stream << "s:" << slider.value << ';';
-  }
-  for (const ControllerAngleValue& angle : state.angles) {
-    stream << "a:" << angle.degrees << ';';
-  }
-  for (const ControllerColorValue& color : state.colors) {
-    stream << "c:" << color.r << ',' << color.g << ',' << color.b << ',' << color.a << ';';
-  }
-  for (const ControllerCheckboxValue& checkbox : state.checkboxes) {
-    stream << "b:" << (checkbox.checked ? 1 : 0) << ';';
-  }
-  for (const ControllerSelectValue& select : state.selects) {
-    stream << "o:" << select.index << ';';
-  }
-  for (const ControllerPointValue& point : state.points) {
-    stream << "t:" << point.x << ',' << point.y << ';';
-  }
-  return stream.str();
-}
 
 double FixedToDouble(PF_Fixed value) {
   return static_cast<double>(value) / 65536.0;
@@ -354,6 +325,7 @@ bool CheckoutControllerStateAtTime(
     }
     return false;
   }
+  int pixelGetterSlot = 0, propertyGetterSlot = 0;
   PF_ParamDef param;
   auto checkoutParam =
     [&](PF_ParamIndex index, A_long checkoutTime, PF_ParamDef* outParam, bool reportFailure = true) -> bool {
@@ -387,6 +359,43 @@ bool CheckoutControllerStateAtTime(
       continue;
     }
 
+    if (kind == RuntimeControllerSlotKind::kPixelGetter || kind == RuntimeControllerSlotKind::kPropertyGetter) {
+      const int getterSlot = GetterStreamSlotForControllerSlot(*bundle, logicalSlot);
+      if (getterSlot < 0) {
+        if (errorMessage) *errorMessage = "The Pixel/Property Getter controller pool is full.";
+        return false;
+      }
+      if (!checkoutParam(GetterParamIndex(getterSlot), timeValue, &param)) return false;
+      CodeSnapshotValue binding;
+      const bool read = ReadCodeSnapshotHandle(in_data, param.u.arb_d.value, &binding);
+      PF_CHECKIN_PARAM(in_data, &param);
+      if (!read) { if (errorMessage) *errorMessage = "Could not read getter binding."; return false; }
+      const bool pixels = kind == RuntimeControllerSlotKind::kPixelGetter;
+      GetterSample& sample = pixels ? outState->pixelGetters[pixelGetterSlot++] : outState->propertyGetters[propertyGetterSlot++];
+      if (!CheckoutGetterSample(in_data, timeValue, binding.sourceText, pixels, &sample, errorMessage)) return false;
+      // A timeline replay checks the same source many times. Log transitions
+      // rather than every checkout so the binding diagnostics stay readable.
+      static std::mutex statusMutex;
+      static std::unordered_map<std::string, std::string> previousStatus;
+      const std::string statusKey =
+        std::to_string(runtime_internal::ResolveLiveEffectSessionId(in_data)) +
+        ':' + std::to_string(logicalSlot);
+      bool changed = false;
+      {
+        std::lock_guard<std::mutex> lock(statusMutex);
+        if (previousStatus.size() > 1024) previousStatus.clear();
+        std::string& last = previousStatus[statusKey];
+        changed = last != sample.infoJson;
+        if (changed) last = sample.infoJson;
+      }
+      if (changed) {
+        runtime_internal::AppendEffectRuntimeDiagnostic(
+          in_data, "getter-source-status", 0, GetterParamIndex(getterSlot), -1,
+          "slot=" + std::to_string(logicalSlot) + " " + sample.infoJson
+        );
+      }
+      continue;
+    }
     PF_ParamIndex paramIndex = ControllerPointParamIndex(logicalSlot);
     if (kind == RuntimeControllerSlotKind::kSlider) {
       paramIndex = ControllerSliderParamIndex(logicalSlot);
@@ -514,9 +523,13 @@ bool CheckoutControllerStateForSketchFrame(
   std::string* errorMessage
 ) {
   if (g_activeControllerTimeline && frame >= 0) {
+    if (g_activeControllerTimeline->empty()) {
+      *outState = ControllerPoolState{};
+      return true;
+    }
     const std::size_t frameIndex = static_cast<std::size_t>(frame);
     if (frameIndex < g_activeControllerTimeline->size()) {
-      *outState = (*g_activeControllerTimeline)[frameIndex];
+      *outState = *(*g_activeControllerTimeline)[frameIndex];
       return true;
     }
     if (errorMessage) {
@@ -543,6 +556,11 @@ long ResolveControllerHistoryStartFrameForStateMismatch(
     return 0;
   }
 
+  for (int slot = 0; slot < kControllerSlotCount; ++slot) {
+    if (cachedState.pixelGetters[slot].fingerprint != liveState.pixelGetters[slot].fingerprint ||
+        cachedState.propertyGetters[slot].fingerprint != liveState.propertyGetters[slot].fingerprint ||
+        cachedState.propertyGetters[slot].dependencyStamp != liveState.propertyGetters[slot].dependencyStamp) return 0;
+  }
   const double frameRate = ResolveSketchSimulationFrameRate(in_data);
   if (!(frameRate > 0.0)) {
     return 0;
@@ -669,8 +687,8 @@ bool EnsureControllerStateFreshForTargetFrame(
     return true;
   }
 
-  const CachedSketchState::FrameSnapshot* exactSnapshot = FindFrameSnapshot(cache, targetFrame);
-  if (!exactSnapshot || !exactSnapshot->hasControllerState) {
+  const auto* recordedState = cache->history.Controllers(targetFrame);
+  if (!recordedState) {
     return true;
   }
 
@@ -686,13 +704,13 @@ bool EnsureControllerStateFreshForTargetFrame(
     return false;
   }
 
-  if (exactSnapshot->controllerState.stateHash == liveState.stateHash) {
+  if (recordedState->stateHash == liveState.stateHash) {
     return true;
   }
 
   const long dirtyStartFrame = ResolveControllerHistoryStartFrameForStateMismatch(
     in_data,
-    exactSnapshot->controllerState,
+    *recordedState,
     liveState
   );
   cache->controllerHistoryDirty = true;
@@ -706,9 +724,10 @@ bool EnsureControllerStateFreshForTargetFrame(
 
 long FindControllerTimelineMismatchFrame(
   const CachedSketchState& cache,
-  const std::vector<std::uint64_t>& livePrefixHashes,
+  const FrameSequence<std::uint64_t>& livePrefixHashes,
   long targetFrame
 ) {
+  targetFrame = std::min(targetFrame, cache.lastFrame);
   if (targetFrame < 0 ||
       targetFrame >= static_cast<long>(livePrefixHashes.size())) {
     return -1;
@@ -731,9 +750,10 @@ long FindControllerTimelineMismatchFrame(
 
 bool CachedControllerTimelineMatchesTarget(
   const CachedSketchState& cache,
-  const std::vector<std::uint64_t>& livePrefixHashes,
+  const FrameSequence<std::uint64_t>& livePrefixHashes,
   long targetFrame
 ) {
+  if (livePrefixHashes.empty()) return true;
   if (targetFrame < 0 ||
       targetFrame >= static_cast<long>(livePrefixHashes.size())) {
     return false;
@@ -776,21 +796,13 @@ bool BuildBitmapFramePlanWithPlanCache(
     return false;
   }
   const std::lock_guard<std::recursive_mutex> lock(runtimeState->mutex);
-  auto& planCache = runtimeState->bitmapFramePlans;
-  auto& planOrder = runtimeState->bitmapFramePlanOrder;
-  constexpr std::size_t kMaxBitmapFramePlans = 256;
+  auto& history = runtimeState->sketch.history;
   for (std::size_t index = 0; index < scenes.size(); index += 1) {
     bitmap::BitmapFramePlanOp op;
     op.frame = scenes[index].first;
 
-    const auto cachedPlan = planCache.find(op.frame);
-    if (cachedPlan != planCache.end()) {
-      op.drawPlan = cachedPlan->second;
-      const auto orderIt = std::find(planOrder.begin(), planOrder.end(), op.frame);
-      if (orderIt != planOrder.end()) {
-        planOrder.erase(orderIt);
-      }
-      planOrder.push_back(op.frame);
+    if (const auto* cached = history.Plan(op.frame)) {
+      op.drawPlan = *cached;
     } else {
       if (!bitmap::planning::Build(
         output,
@@ -808,13 +820,7 @@ bool BuildBitmapFramePlanWithPlanCache(
         *outPlan = framePlan;
         return false;
       }
-      planCache[op.frame] = op.drawPlan;
-      planOrder.push_back(op.frame);
-      while (planOrder.size() > kMaxBitmapFramePlans) {
-        const long evictedFrame = planOrder.front();
-        planOrder.erase(planOrder.begin());
-        planCache.erase(evictedFrame);
-      }
+      history.CachePlan(op.frame, op.drawPlan, runtimeState->sketch.frameCacheBudgetBytes);
     }
 
     if (op.drawPlan.surfaceStart == bitmap::BITMAP_SURFACE_CLEAR) {
@@ -964,31 +970,8 @@ void UpdateFrameGlobals(
   SetJsNumber(ctx, globalObject, "millis", currentTime * 1000.0);
 }
 
-void StoreFrameSnapshot(
-  CachedSketchState* cache,
-  long frame,
-  const ScenePayload& scene
-) {
-  if (!cache) {
-    return;
-  }
-
-  CachedSketchState::FrameSnapshot exactSnapshot;
-  exactSnapshot.frame = frame;
-  exactSnapshot.scene = scene;
-  exactSnapshot.controllerState = cache->controllerState;
-  exactSnapshot.hasControllerState = cache->hasControllerState;
-
-  cache->exactSnapshots[frame] = exactSnapshot;
-  auto existingExact = std::find(cache->exactSnapshotOrder.begin(), cache->exactSnapshotOrder.end(), frame);
-  if (existingExact != cache->exactSnapshotOrder.end()) {
-    cache->exactSnapshotOrder.erase(existingExact);
-  }
-  cache->exactSnapshotOrder.push_back(frame);
-  EnforceFrameSnapshotBudget(cache);
-}
-
 bool BuildSettledDisplaySceneForFrame(
+  PF_InData* in_data,
   CachedSketchState* cache,
   PF_LayerDef* output,
   JSObjectRef globalObject,
@@ -1028,7 +1011,7 @@ bool BuildSettledDisplaySceneForFrame(
     cache->runtime.scene,
     output,
     simulationFrameRate,
-    simulationFrameRate > 0.0 ? static_cast<double>(frame) / simulationFrameRate : 0.0,
+    simulationFrameRate > 0.0 ? static_cast<double>(frame - 1) / simulationFrameRate : 0.0,
     std::max<long>(1, cache->runtime.loopState.drawCount)
   );
 
@@ -1036,6 +1019,8 @@ bool BuildSettledDisplaySceneForFrame(
   {
     const ScopedActiveRuntime activeRuntime(&cache->runtime);
     controllerApplied = ApplyControllerStateToRuntime(
+      in_data,
+      &cache->runtime,
       cache->context,
       frameControllerState,
       false,
@@ -1105,11 +1090,13 @@ void ResetCachedSketchState(CachedSketchState* cache) {
   cache->controllerHistoryDirty = false;
   cache->controllerHistoryDirtyFrame = -1;
   cache->valid = false;
-  cache->exactSnapshots.clear();
-  cache->exactSnapshotOrder.clear();
-  cache->frameScenes.clear();
+  cache->history = FrameHistory();
   cache->frameControllerTimelineHashes.clear();
 }
+
+bool ApplySoftCodeCuesForFrame(
+  CachedSketchState* cache, PF_InData* in_data, long frame, std::string* errorMessage
+);
 
 bool InitializeCachedSketchState(
   CachedSketchState* cache,
@@ -1160,6 +1147,11 @@ bool InitializeCachedSketchState(
   cache->outputHeight = output->height;
   cache->runtime.scene.canvasWidth = static_cast<double>(output->width);
   cache->runtime.scene.canvasHeight = static_cast<double>(output->height);
+  // The first displayed scene owns the initial transparent canvas, including
+  // setup-only drawings and setup pixels read by the first draw.
+  SceneCommand initialClear;
+  initialClear.type = "clear";
+  cache->runtime.scene.commands.push_back(std::move(initialClear));
   cache->runtime.desiredFrameRate = GetFrameRate(in_data);
   cache->runtime.randomState = 0x12345678UL;
   cache->runtime.pixelDensity = std::max(1.0, pixelDensity);
@@ -1179,7 +1171,8 @@ bool InitializeCachedSketchState(
     ResetCachedSketchState(cache);
     return false;
   }
-  initialControllerState.stateHash = BuildControllerStateHash(initialControllerState);
+  const bool hasControllerInputs = !g_activeControllerTimeline || !g_activeControllerTimeline->empty();
+  if (hasControllerInputs) initialControllerState.stateHash = BuildControllerStateHash(initialControllerState);
   cache->controllerStateHash = initialControllerState.stateHash;
   cache->controllerState = initialControllerState;
   cache->hasControllerState = true;
@@ -1244,6 +1237,8 @@ bool InitializeCachedSketchState(
 
   if (preloadFn && !JSValueIsNull(cache->context, preloadFn) && !JSValueIsUndefined(cache->context, preloadFn)) {
     if (!ApplyControllerStateToRuntime(
+          in_data,
+          &cache->runtime,
           cache->context,
           initialControllerState,
           false,
@@ -1261,6 +1256,8 @@ bool InitializeCachedSketchState(
   }
 
   if (!ApplyControllerStateToRuntime(
+        in_data,
+        &cache->runtime,
         cache->context,
         initialControllerState,
         false,
@@ -1284,9 +1281,11 @@ bool InitializeCachedSketchState(
     cache->drawFn = drawFn;
     JSValueProtect(cache->context, cache->drawFn);
 
-    // p5 completes one mandatory draw immediately after setup, even when
-    // setup called noLoop(). Materialize that draw into frame zero so Bitmap
-    // and Vector expose the same first-frame lifecycle.
+    if (!ApplySoftCodeCuesForFrame(cache, in_data, 1, errorMessage)) {
+      ResetCachedSketchState(cache);
+      return false;
+    }
+    // AE frame 1 is the segment origin. setup and the first draw share it.
     if (BeginRuntimeDrawTick(&cache->runtime.loopState)) {
       ResetRuntimeTransientDrawingState(&cache->runtime, true);
       UpdateFrameGlobals(
@@ -1320,11 +1319,13 @@ bool InitializeCachedSketchState(
   }
 
   cache->latestScene = cache->runtime.scene;
-  cache->lastFrame = 0;
-  cache->simulatedFrame = 0;
+  cache->lastFrame = 1;
+  cache->simulatedFrame = 1;
   cache->valid = true;
-  cache->frameScenes[0] = cache->latestScene;
-  StoreFrameSnapshot(cache, 0, cache->latestScene);
+  if (!cache->history.Store(1, cache->latestScene, initialControllerState.stateHash.empty() ? nullptr : &cache->controllerState, cache->frameCacheBudgetBytes, errorMessage)) {
+    ResetCachedSketchState(cache);
+    return false;
+  }
 #if defined(_WIN32)
   JSGarbageCollect(cache->context);
 #endif
@@ -1435,6 +1436,7 @@ bool AdvanceCachedSketchState(
   PF_InData* in_data,
   PF_LayerDef* output,
   long targetFrame,
+  const FrameSequence<std::uint64_t>& timelineHashes,
   const std::function<bool()>& shouldCancel,
   std::string* errorMessage
 ) {
@@ -1455,6 +1457,8 @@ bool AdvanceCachedSketchState(
   JSObjectRef globalObject = JSContextGetGlobalObject(cache->context);
 
   for (long frame = cache->simulatedFrame + 1; frame <= targetFrame; ++frame) {
+    // Cancel between complete ticks to keep the published frames and the live
+    // JavaScript continuation available to other render invocations.
     if (shouldCancel && shouldCancel()) {
       if (errorMessage) {
         *errorMessage = "render-cancelled";
@@ -1469,7 +1473,9 @@ bool AdvanceCachedSketchState(
         )) {
       return false;
     }
-    const std::string previousControllerStateHash = cache->controllerStateHash;
+    const bool hasControllerInputs = !g_activeControllerTimeline || !g_activeControllerTimeline->empty();
+    const std::string previousControllerStateHash = hasControllerInputs
+      ? BuildControllerStateHash(cache->controllerState, false) : std::string();
     const bool hadPreviousControllerState = cache->hasControllerState;
     ControllerPoolState frameControllerState;
     if (!CheckoutControllerStateForSketchFrame(
@@ -1484,18 +1490,13 @@ bool AdvanceCachedSketchState(
     cache->runtime.scene.commands.clear();
     cache->runtime.scene.imageAssets.clear();
 
-    bool controllerApplied = false;
-    {
+    if (hasControllerInputs) {
       const ScopedActiveRuntime activeRuntime(&cache->runtime);
-      controllerApplied = ApplyControllerStateToRuntime(
-        cache->context,
-        frameControllerState,
-        true,
-        errorMessage
-      );
-    }
-    if (!controllerApplied) {
-      return false;
+      if (!ApplyControllerStateToRuntime(
+            in_data, &cache->runtime, cache->context, frameControllerState, true, errorMessage)) {
+        cache->valid = false;
+        return false;
+      }
     }
     const bool shouldDraw = BeginRuntimeDrawTick(&cache->runtime.loopState);
 
@@ -1510,7 +1511,7 @@ bool AdvanceCachedSketchState(
         cache->runtime.scene,
         output,
         simulationFrameRate,
-        simulationFrameRate > 0.0 ? static_cast<double>(frame) / simulationFrameRate : 0.0,
+        simulationFrameRate > 0.0 ? static_cast<double>(frame - 1) / simulationFrameRate : 0.0,
         cache->runtime.loopState.drawCount + 1
       );
 
@@ -1526,17 +1527,11 @@ bool AdvanceCachedSketchState(
         );
       }
       if (!drawOk) {
+        cache->valid = false;
         return false;
       }
       CompleteRuntimeDraw(&cache->runtime.loopState);
       drawsThisTick += 1;
-
-      if (shouldCancel && shouldCancel()) {
-        if (errorMessage) {
-          *errorMessage = "render-cancelled";
-        }
-        return false;
-      }
 
       drawAgain =
         drawsThisTick < kMaxPendingRedraws &&
@@ -1544,10 +1539,15 @@ bool AdvanceCachedSketchState(
     }
 
     ScenePayload frameScene = cache->runtime.scene;
-    if (shouldDraw && drawsThisTick == 1 && hadPreviousControllerState &&
-        previousControllerStateHash != frameControllerState.stateHash) {
+    // Source time/revision changes are frame inputs, not interactive edits.
+    // Including their fingerprints here ran draw() a second time every frame,
+    // including full JS state capture and another loadPixels(). Cache identity
+    // still includes getters; only the legacy interactive settling pass omits them.
+    if (hasControllerInputs && shouldDraw && drawsThisTick == 1 && hadPreviousControllerState &&
+        previousControllerStateHash != BuildControllerStateHash(frameControllerState, false)) {
       ScenePayload settledScene;
       if (!BuildSettledDisplaySceneForFrame(
+            in_data,
             cache,
             output,
             globalObject,
@@ -1557,6 +1557,7 @@ bool AdvanceCachedSketchState(
             &settledScene,
             errorMessage
           )) {
+        cache->valid = false;
         return false;
       }
       frameScene = settledScene;
@@ -1572,9 +1573,16 @@ bool AdvanceCachedSketchState(
     cache->controllerState = frameControllerState;
     cache->controllerStateHash = frameControllerState.stateHash;
     cache->hasControllerState = true;
-    cache->frameScenes[frame] = frameScene;
-    if (frame == targetFrame) {
-      StoreFrameSnapshot(cache, frame, frameScene);
+    // On a controller edit JS rebuilds its state by running from setup. Keep
+    // the recorded output of unchanged frames, including unseeded randomness.
+    const auto* snapshot = frame == targetFrame && hasControllerInputs ? &cache->controllerState : nullptr;
+    if (!cache->history.Contains(frame) &&
+        !cache->history.Store(frame, frameScene, snapshot, cache->frameCacheBudgetBytes, errorMessage)) {
+      cache->valid = false;
+      return false;
+    }
+    if (static_cast<std::size_t>(frame) < timelineHashes.size()) {
+      cache->frameControllerTimelineHashes[frame] = timelineHashes[static_cast<std::size_t>(frame)];
     }
   }
 
@@ -1748,8 +1756,7 @@ void ClearCachedSketchByKey(std::uintptr_t cacheKey, const char* reason) {
   const auto runtimeState = RemoveEffectRuntimeState(cacheKey);
   if (runtimeState) {
     const std::lock_guard<std::recursive_mutex> lock(runtimeState->mutex);
-    runtimeState->bitmapFramePlans.clear();
-    runtimeState->bitmapFramePlanOrder.clear();
+    runtimeState->sketch.history.ClearPlans();
     runtimeState->independentSurfaceFrames.clear();
     ResetCachedSketchState(&runtimeState->sketch);
   }
@@ -1758,6 +1765,7 @@ void ClearCachedSketchByKey(std::uintptr_t cacheKey, const char* reason) {
 }
 
 void ClearAllCachedSketches() {
+  ClearNativeGetterFrames();
   std::vector<std::shared_ptr<EffectRuntimeState>> runtimeStates;
   {
     const std::lock_guard<std::mutex> lock(gEffectRuntimeStatesMutex);
@@ -1768,8 +1776,7 @@ void ClearAllCachedSketches() {
   }
   for (const auto& runtimeState : runtimeStates) {
     const std::lock_guard<std::recursive_mutex> lock(runtimeState->mutex);
-    runtimeState->bitmapFramePlans.clear();
-    runtimeState->bitmapFramePlanOrder.clear();
+    runtimeState->sketch.history.ClearPlans();
     runtimeState->independentSurfaceFrames.clear();
     ResetCachedSketchState(&runtimeState->sketch);
   }
@@ -1883,12 +1890,32 @@ bool PrepareEffectRuntimeDocument(
       preparationState->hasControllerTimeline = false;
     }
     preparedDocument = preparationState->document;
+    preparationState->hasPixelGetter.store(
+      DocumentHasPixelGetter(preparedDocument), std::memory_order_release);
   }
 
   {
     const std::lock_guard<std::recursive_mutex> lock(invocationState->mutex);
     invocationState->document = std::move(preparedDocument);
     invocationState->hasDocument = true;
+    invocationState->hasPixelGetter.store(
+      DocumentHasPixelGetter(invocationState->document), std::memory_order_release);
+  }
+  return true;
+}
+
+bool CopyInvocationPixelGetterTimeline(std::uintptr_t invocationKey, int pixelSlot,
+  std::vector<std::shared_ptr<const GetterSample>>* samples) {
+  if (!samples || pixelSlot < 0 || pixelSlot >= kControllerSlotCount) return false;
+  const auto state = ResolveEffectRuntimeState(invocationKey, false);
+  if (!state) return false;
+  const std::lock_guard<std::recursive_mutex> lock(state->mutex);
+  if (!state->hasControllerTimeline) return false;
+  samples->clear();
+  samples->reserve(state->controllerTimeline.size());
+  for (std::size_t i = 0; i < state->controllerTimeline.size(); ++i) {
+    const auto& frame = state->controllerTimeline[i];
+    samples->emplace_back(frame, &frame->pixelGetters[pixelSlot]);
   }
   return true;
 }
@@ -1928,13 +1955,6 @@ bool CaptureEffectControllerTimeline(
     }
     document = invocationState->document;
   }
-  if (!preparationState->hasDocument) {
-    if (errorMessage) {
-      *errorMessage = "Controller timeline capture requires a prepared Sketch Document.";
-    }
-    return false;
-  }
-
   const ScopedRuntimeDocument documentScope(&document);
   const double simulationFrameRate = GetFrameRate(in_data);
   const A_Time currentTime = {
@@ -1949,10 +1969,17 @@ bool CaptureEffectControllerTimeline(
     CodeTimelineFrameRounding::kDown
   );
 
+  bool hasGetters = false;
   std::vector<PF_ParamIndex> dependencyParamIndices;
   for (int logicalSlot = 0; logicalSlot < kControllerSlotCount; ++logicalSlot) {
     const RuntimeControllerSlotKind kind = ResolveControllerSlotKind(document, logicalSlot);
     if (kind == RuntimeControllerSlotKind::kNone) {
+      continue;
+    }
+    if (kind == RuntimeControllerSlotKind::kPixelGetter || kind == RuntimeControllerSlotKind::kPropertyGetter) {
+      hasGetters = true;
+      const int getterSlot = GetterStreamSlotForControllerSlot(document, logicalSlot);
+      if (getterSlot >= 0) dependencyParamIndices.push_back(GetterParamIndex(getterSlot));
       continue;
     }
     PF_ParamIndex paramIndex = ControllerPointParamIndex(logicalSlot);
@@ -1968,6 +1995,19 @@ bool CaptureEffectControllerTimeline(
       paramIndex = ControllerSelectParamIndex(logicalSlot);
     }
     dependencyParamIndices.push_back(paramIndex);
+  }
+
+  if (dependencyParamIndices.empty() && !hasGetters) {
+    const std::lock_guard<std::recursive_mutex> lock(invocationState->mutex);
+    invocationState->controllerTimeline.clear();
+    invocationState->controllerTimelinePrefixHashes.clear();
+    invocationState->controllerTimelineHash = "no-controllers";
+    invocationState->controllerTimelineFrameRate = simulationFrameRate;
+    invocationState->controllerTimelineTargetFrame = targetFrame;
+    invocationState->hasControllerTimeline = true;
+    if (targetFrameOut) *targetFrameOut = targetFrame;
+    if (timelineHashOut) *timelineHashOut = invocationState->controllerTimelineHash;
+    return true;
   }
 
   AEFX_SuiteScoper<PF_ParamUtilsSuite3> paramUtilsSuite(
@@ -1999,13 +2039,17 @@ bool CaptureEffectControllerTimeline(
     }
   }
 
-  std::vector<ControllerPoolState> timeline;
-  std::vector<std::uint64_t> timelinePrefixHashes;
+  ControllerTimeline timeline;
+  FrameSequence<std::uint64_t> timelinePrefixHashes;
+  const std::string getterRevision = hasGetters ? GetterProjectRevision(in_data) : std::string();
+  const std::string timelineDocument = document.sourceHash + "/" + document.controllerHash +
+    "@" + CodeCueTimeIdentity(document.codeStartTime);
   std::string timelineHashText;
   {
     const std::lock_guard<std::recursive_mutex> lock(preparationState->mutex);
     bool dependencyStatesMatch =
       capturedDependencyStates &&
+      preparationState->controllerGetterRevision == getterRevision &&
       preparationState->hasControllerDependencyStates &&
       preparationState->controllerDependencyParamIndices == dependencyParamIndices &&
       preparationState->controllerDependencyStates.size() == dependencyStates.size();
@@ -2028,12 +2072,7 @@ bool CaptureEffectControllerTimeline(
       preparationState->hasControllerTimeline &&
       dependencyStatesMatch &&
       std::fabs(preparationState->controllerTimelineFrameRate - simulationFrameRate) < 1e-9 &&
-      preparationState->document.sourceHash == document.sourceHash &&
-      preparationState->document.controllerHash == document.controllerHash &&
-      CodeCueTimesEqual(
-        preparationState->document.codeStartTime,
-        document.codeStartTime
-      );
+      preparationState->controllerTimelineDocument == timelineDocument;
     if (!timelineCompatible) {
       preparationState->controllerTimeline.clear();
       preparationState->controllerTimelinePrefixHashes.clear();
@@ -2042,6 +2081,8 @@ bool CaptureEffectControllerTimeline(
       preparationState->hasControllerTimeline = true;
     }
     preparationState->controllerDependencyParamIndices = dependencyParamIndices;
+    preparationState->controllerGetterRevision = getterRevision;
+    preparationState->controllerTimelineDocument = timelineDocument;
     preparationState->controllerDependencyStates = dependencyStates;
     preparationState->hasControllerDependencyStates = capturedDependencyStates;
 
@@ -2061,7 +2102,7 @@ bool CaptureEffectControllerTimeline(
         return false;
       }
       const ControllerPoolState& cachedTargetState =
-        preparationState->controllerTimeline[static_cast<std::size_t>(targetFrame)];
+        *preparationState->controllerTimeline[static_cast<std::size_t>(targetFrame)];
       if (liveTargetState.stateHash != cachedTargetState.stateHash) {
         preparationState->controllerTimeline.clear();
         preparationState->controllerTimelinePrefixHashes.clear();
@@ -2094,7 +2135,11 @@ bool CaptureEffectControllerTimeline(
         rollingHash ^= static_cast<std::uint64_t>(byte);
         rollingHash *= 1099511628211ULL;
       }
-      preparationState->controllerTimeline.push_back(std::move(state));
+      auto& history = preparationState->controllerTimeline;
+      // Getter samples carry the exact checkout time even if their values match.
+      auto sample = !hasGetters && !history.empty() && history.back()->stateHash == state.stateHash
+        ? history.back() : std::make_shared<const ControllerPoolState>(std::move(state));
+      history.push_back(std::move(sample));
       preparationState->controllerTimelinePrefixHashes.push_back(rollingHash);
     }
 
@@ -2113,15 +2158,8 @@ bool CaptureEffectControllerTimeline(
     hashStream << std::hex << std::setfill('0') << std::setw(16)
                << preparationState->controllerTimelinePrefixHashes[static_cast<std::size_t>(targetFrame)];
     timelineHashText = hashStream.str();
-    timeline.assign(
-      preparationState->controllerTimeline.begin(),
-      preparationState->controllerTimeline.begin() + static_cast<std::ptrdiff_t>(targetFrame + 1)
-    );
-    timelinePrefixHashes.assign(
-      preparationState->controllerTimelinePrefixHashes.begin(),
-      preparationState->controllerTimelinePrefixHashes.begin() +
-        static_cast<std::ptrdiff_t>(targetFrame + 1)
-    );
+    timeline = preparationState->controllerTimeline.prefix(targetFrame + 1);
+    timelinePrefixHashes = preparationState->controllerTimelinePrefixHashes.prefix(targetFrame + 1);
   }
 
   {
@@ -2283,12 +2321,12 @@ std::optional<ScenePayload> ExecuteSketchAtCurrentTime(
       return std::nullopt;
     }
   }
-  if (!invocationState->controllerTimelinePrefixHashes.empty() &&
-      cache.frameControllerTimelineHashes.find(0) ==
-        cache.frameControllerTimelineHashes.end()) {
-    cache.frameControllerTimelineHashes[0] =
-      invocationState->controllerTimelinePrefixHashes.front();
-  }
+  const auto storeInitialHashes = [&]() {
+    const auto& hashes = invocationState->controllerTimelinePrefixHashes;
+    if (!hashes.empty()) cache.frameControllerTimelineHashes.emplace(0, hashes.front());
+    if (hashes.size() > 1) cache.frameControllerTimelineHashes.emplace(1, hashes[1]);
+  };
+  storeInitialHashes();
 
   const long timelineMismatchFrame = FindControllerTimelineMismatchFrame(
     cache,
@@ -2368,81 +2406,19 @@ std::optional<ScenePayload> ExecuteSketchAtCurrentTime(
       }
     }
 
-    const CachedSketchState::FrameSnapshot* staticSnapshot = FindFrameSnapshot(&cache, targetFrame);
-    if (!staticSnapshot) {
-      StoreFrameSnapshot(&cache, targetFrame, cache.latestScene);
-      staticSnapshot = FindFrameSnapshot(&cache, targetFrame);
-    }
-
     if (controllerHistoryAffectsTarget) {
       cache.controllerHistoryDirty = false;
       cache.controllerHistoryDirtyFrame = -1;
     }
 
+    storeInitialHashes();
     return cache.latestScene;
   }
 
-  const CachedSketchState::FrameSnapshot* exactSnapshot = FindFrameSnapshot(&cache, targetFrame);
-  const bool exactSnapshotCanReturn =
-    exactSnapshot &&
-    CachedControllerTimelineMatchesTarget(
-      cache,
-      invocationState->controllerTimelinePrefixHashes,
-      targetFrame
-    );
-  if (exactSnapshotCanReturn) {
-    // Exact-frame output is immutable. Do not restore its partial JSON state
-    // into the live forward lane; that lane remains parked at its frontier.
-    const double totalMs = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - executeStarted
-    ).count();
-    std::ostringstream timingDetail;
-    timingDetail << std::fixed << std::setprecision(3)
-      << "stage=evaluator cache=exact totalMs=" << totalMs
-      << " target=" << targetFrame
-      << " frontier=" << cache.lastFrame
-      << " renderCache=" << renderCacheKey;
-    runtime_internal::AppendEffectRuntimeDiagnostic(
-      in_data,
-      "render-timing",
-      0,
-      static_cast<PF_ParamIndex>(-1),
-      targetFrame,
-      timingDetail.str()
-    );
-    return exactSnapshot->scene;
-  }
-
-  const auto recordedScene = cache.frameScenes.find(targetFrame);
-  const bool recordedSceneCanReturn =
-    targetFrame < cache.lastFrame &&
-    recordedScene != cache.frameScenes.end() &&
-    CachedControllerTimelineMatchesTarget(
-      cache,
-      invocationState->controllerTimelinePrefixHashes,
-      targetFrame
-    );
-  if (recordedSceneCanReturn) {
-    // Immutable per-frame command history serves both render backends. Keep
-    // the live JavaScript evaluator parked at its forward frontier.
-    const double totalMs = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - executeStarted
-    ).count();
-    std::ostringstream timingDetail;
-    timingDetail << std::fixed << std::setprecision(3)
-      << "stage=evaluator cache=history totalMs=" << totalMs
-      << " target=" << targetFrame
-      << " frontier=" << cache.lastFrame
-      << " renderCache=" << renderCacheKey;
-    runtime_internal::AppendEffectRuntimeDiagnostic(
-      in_data,
-      "render-timing",
-      0,
-      static_cast<PF_ParamIndex>(-1),
-      targetFrame,
-      timingDetail.str()
-    );
-    return recordedScene->second;
+  if (!controllerHistoryAffectsTarget && cache.history.Contains(targetFrame) &&
+      CachedControllerTimelineMatchesTarget(cache, invocationState->controllerTimelinePrefixHashes, targetFrame)) {
+    const auto recorded = cache.history.Read(targetFrame, errorMessage);
+    return recorded ? std::optional<ScenePayload>(*recorded) : std::nullopt;
   }
 
   const long windowEnd = targetFrame;
@@ -2461,9 +2437,7 @@ std::optional<ScenePayload> ExecuteSketchAtCurrentTime(
       }
     }
 
-    std::unordered_map<long, CachedSketchState::FrameSnapshot> preservedExactSnapshots = cache.exactSnapshots;
-    std::vector<long> preservedExactOrder = cache.exactSnapshotOrder;
-    std::unordered_map<long, ScenePayload> preservedFrameScenes = cache.frameScenes;
+    FrameHistory preservedHistory = std::move(cache.history);
     std::unordered_map<long, std::uint64_t> preservedFrameTimelineHashes =
       cache.frameControllerTimelineHashes;
 
@@ -2487,20 +2461,14 @@ std::optional<ScenePayload> ExecuteSketchAtCurrentTime(
       return std::nullopt;
     }
 
-    for (const auto& entry : preservedExactSnapshots) {
-      cache.exactSnapshots[entry.first] = entry.second;
-    }
-    MergeFrameOrder(&cache.exactSnapshotOrder, preservedExactOrder);
-
-    for (const auto& entry : preservedFrameScenes) {
-      cache.frameScenes[entry.first] = entry.second;
-    }
+    if (preservedHistory.Contains(1)) cache.history = std::move(preservedHistory);
     for (const auto& entry : preservedFrameTimelineHashes) {
       cache.frameControllerTimelineHashes[entry.first] = entry.second;
     }
 
   }
 
+  storeInitialHashes();
   const long advanceStartFrame = cache.lastFrame;
   const auto advanceStarted = std::chrono::steady_clock::now();
   if (!AdvanceCachedSketchState(
@@ -2508,31 +2476,15 @@ std::optional<ScenePayload> ExecuteSketchAtCurrentTime(
     in_data,
     output,
     windowEnd,
+    invocationState->controllerTimelinePrefixHashes,
     shouldCancel,
     errorMessage
   )) {
     return std::nullopt;
   }
-  const long firstHashFrame = std::max<long>(0, advanceStartFrame + 1);
-  const long lastHashFrame = std::min<long>(
-    targetFrame,
-    static_cast<long>(invocationState->controllerTimelinePrefixHashes.size()) - 1
-  );
-  for (long frame = firstHashFrame; frame <= lastHashFrame; ++frame) {
-    cache.frameControllerTimelineHashes[frame] =
-      invocationState->controllerTimelinePrefixHashes[static_cast<std::size_t>(frame)];
-  }
   const double advanceMs = std::chrono::duration<double, std::milli>(
     std::chrono::steady_clock::now() - advanceStarted
   ).count();
-
-  exactSnapshot = FindFrameSnapshot(&cache, targetFrame);
-  if (!exactSnapshot) {
-    if (errorMessage) {
-      *errorMessage = "Failed to materialize dense frame window.";
-    }
-    return std::nullopt;
-  }
 
   if (controllerHistoryAffectsTarget) {
     cache.controllerHistoryDirty = false;
@@ -2559,7 +2511,7 @@ std::optional<ScenePayload> ExecuteSketchAtCurrentTime(
     timingDetail.str()
   );
 
-  return exactSnapshot->scene;
+  return cache.latestScene;
 }
 
 bool BuildBitmapFramePlanAtCurrentTime(
@@ -2568,7 +2520,8 @@ bool BuildBitmapFramePlanAtCurrentTime(
   std::uintptr_t renderCacheKey,
   PF_LayerDef* output,
   bitmap::BitmapFramePlan* outPlan,
-  std::string* errorMessage
+  std::string* errorMessage,
+  BitmapPlanningPhase phase
 ) {
   if (!output || !outPlan) {
     if (errorMessage) {
@@ -2586,7 +2539,21 @@ bool BuildBitmapFramePlanAtCurrentTime(
     }
     return false;
   }
-  const std::lock_guard<std::recursive_mutex> lock(runtimeState->mutex);
+  const auto invocationState = ResolveEffectRuntimeState(invocationKey, false);
+  if (invocationState) {
+    runtimeState->hasPixelGetter.store(
+      invocationState->hasPixelGetter.load(std::memory_order_acquire),
+      std::memory_order_release);
+  }
+  std::unique_lock<std::recursive_mutex> lock(runtimeState->mutex, std::defer_lock);
+  const auto waitStarted = std::chrono::steady_clock::now();
+  if (!LockBitmapRenderState(*runtimeState, &lock, errorMessage, phase)) return false;
+  const double waitMs = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - waitStarted).count();
+  if (waitMs >= 10.0) {
+    runtime_internal::AppendEffectRuntimeDiagnostic(in_data, "getter-plan-wait", 0, -1, -1,
+      "phase=pre-render waitMs=" + std::to_string(waitMs) + " result=acquired");
+  }
   long targetFrame = 0;
   const auto scene = ExecuteSketchAtCurrentTime(
     in_data,
@@ -2617,17 +2584,15 @@ bool BuildBitmapFramePlanAtCurrentTime(
     outScenes->clear();
     outScenes->reserve(static_cast<std::size_t>(lastFrame - firstFrame + 1));
     for (long frame = firstFrame; frame <= lastFrame; ++frame) {
-      const auto frameScene = cache.frameScenes.find(frame);
-      if (frameScene == cache.frameScenes.end()) {
-        return false;
-      }
-      outScenes->push_back(std::make_pair(frame, frameScene->second));
+      const auto frameScene = cache.history.Read(frame, errorMessage);
+      if (!frameScene) return false;
+      outScenes->emplace_back(frame, *frameScene);
     }
     return true;
   };
 
   std::vector<std::pair<long, ScenePayload>> scenes;
-  scenes.push_back(std::make_pair(targetFrame, *scene));
+  scenes.emplace_back(cache.drawFn ? targetFrame : 1L, *scene);
   bitmap::BitmapFramePlan targetOnlyPlan;
   if (!BuildBitmapFramePlanWithPlanCache(
         &planSurface,
@@ -2672,7 +2637,7 @@ bool BuildBitmapFramePlanAtCurrentTime(
   // plans concurrently and execute them in a different order, so a delta-only
   // plan can become invalid before Metal sees it. Start at the latest known
   // independent surface, or at the simulation origin when none exists.
-  const long firstFrame = cache.frameScenes.find(0) != cache.frameScenes.end() ? 0L : 1L;
+  constexpr long firstFrame = 1;
   long fallbackStartFrame = firstFrame;
   const auto barrierAfterTarget = runtimeState->independentSurfaceFrames.upper_bound(targetFrame);
   if (barrierAfterTarget != runtimeState->independentSurfaceFrames.begin()) {
@@ -2681,12 +2646,7 @@ bool BuildBitmapFramePlanAtCurrentTime(
       fallbackStartFrame = *nearestBarrier;
     }
   }
-  if (!collectScenes(fallbackStartFrame, targetFrame, &scenes)) {
-    if (errorMessage) {
-      *errorMessage = "The shared frame lane is missing a frame delta required for a self-contained plan.";
-    }
-    return false;
-  }
+  if (!collectScenes(fallbackStartFrame, targetFrame, &scenes)) return false;
 
   const bool planOk = BuildBitmapFramePlanWithPlanCache(
     &planSurface,
@@ -2760,7 +2720,14 @@ bool BuildBitmapCpuFramePlanAtCurrentTime(
     }
     return false;
   }
-  const std::lock_guard<std::recursive_mutex> lock(runtimeState->mutex);
+  const auto invocationState = ResolveEffectRuntimeState(invocationKey, false);
+  if (invocationState) {
+    runtimeState->hasPixelGetter.store(
+      invocationState->hasPixelGetter.load(std::memory_order_acquire),
+      std::memory_order_release);
+  }
+  std::unique_lock<std::recursive_mutex> lock(runtimeState->mutex, std::defer_lock);
+  if (!LockBitmapRenderState(*runtimeState, &lock, errorMessage)) return false;
   long targetFrame = 0;
   const auto scene = ExecuteSketchAtCurrentTime(
     in_data,
@@ -2788,7 +2755,7 @@ bool BuildBitmapCpuFramePlanAtCurrentTime(
 
   PF_LayerDef planSurface = *output;
   std::vector<std::pair<long, ScenePayload>> scenes;
-  scenes.push_back(std::make_pair(targetFrame, *scene));
+  scenes.emplace_back(cache.drawFn ? targetFrame : 1L, *scene);
   bitmap::BitmapFramePlan targetOnlyPlan;
   if (!BuildBitmapFramePlanWithPlanCache(
         &planSurface,
@@ -2809,7 +2776,10 @@ bool BuildBitmapCpuFramePlanAtCurrentTime(
     *outPlan = std::move(targetOnlyPlan);
   } else {
     planMode = "stateful-full-replay";
-    const long firstFrame = cache.frameScenes.find(0) != cache.frameScenes.end() ? 0L : 1L;
+    long firstFrame = 1;
+    const auto barrierEnd = runtimeState->independentSurfaceFrames.upper_bound(targetFrame);
+    if (barrierEnd != runtimeState->independentSurfaceFrames.begin())
+      firstFrame = *std::prev(barrierEnd);
     scenes.clear();
     scenes.reserve(static_cast<std::size_t>(std::max<long>(0, targetFrame - firstFrame + 1)));
     for (long frame = firstFrame; frame <= targetFrame; ++frame) {
@@ -2819,14 +2789,9 @@ bool BuildBitmapCpuFramePlanAtCurrentTime(
         }
         return false;
       }
-      const auto frameScene = cache.frameScenes.find(frame);
-      if (frameScene == cache.frameScenes.end()) {
-        if (errorMessage) {
-          *errorMessage = "The shared frame lane is missing a frame delta required for CPU replay.";
-        }
-        return false;
-      }
-      scenes.push_back(std::make_pair(frame, frameScene->second));
+      const auto frameScene = cache.history.Read(frame, errorMessage);
+      if (!frameScene) return false;
+      scenes.emplace_back(frame, *frameScene);
     }
     if (!BuildBitmapFramePlanWithPlanCache(
           &planSurface,

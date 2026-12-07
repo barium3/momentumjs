@@ -5,7 +5,7 @@ This page is for contributors who want to build and run Momentum from source.
 ## Requirements
 
 - Adobe After Effects installed on the machine
-- After Effects SDK available locally
+- After Effects SDK with `AEGP_StreamSuite6` and `AEGP_KeyframeSuite5` (AE 22.5 or later) available locally
 - macOS with Xcode, or Windows x64 with Visual Studio 2022 Build Tools, CMake,
   vcpkg, and a CUDA Toolkit that supplies `nvcc`
 
@@ -23,11 +23,14 @@ bash scripts/install-dev.sh
 
 This command:
 
-1. builds `Momentum.plugin`
+1. builds `Momentum.plugin` and its matching `MomentumAnalysis` executable
 2. installs the CEP extension
 3. installs the native plugin
 
-After it finishes, restart After Effects.
+After it finishes, restart After Effects. Vector analysis and Bitmap controller
+discovery run in a separate process. Escape cancels analysis, and an analysis
+that takes over ten seconds stops before applying its result to AE. The
+Windows helper uses the Microsoft Edge WebView2 Runtime.
 
 ### Windows
 
@@ -104,11 +107,14 @@ macOS Universal plug-in. Then run on macOS:
 bash scripts/package-release.sh
 ```
 
-Creates `dist/momentumjs.zip` with:
+The packager moves any previous zip into `dist/previous-release.*/` and publishes
+`dist/momentumjs.zip` only after both platform payloads have been assembled.
+It checks the staged Windows release version and both executable hashes against
+`BUILD-INFO.txt`. The archive includes:
 
 1. the shared CEP payload under `extension/`
-2. `native/macos/Momentum.plugin`
-3. `native/windows/Momentum.aex` and any runtime DLLs
+2. `native/macos/Momentum.plugin` and the Universal `MomentumAnalysis` executable
+3. `native/windows/Momentum.aex`, `MomentumAnalysis.exe`, and any runtime DLLs
 4. macOS and Windows install/uninstall entrypoints
 5. end-user and API documentation
 
@@ -153,7 +159,11 @@ plug-in and writable transport files remain under the user's Adobe
   `path`, and `retryable` when adding a new producer.
 - `js/ui/editor/bitmapControllerBootstrap.js` discovers controllers in a
   no-I/O sandbox. Asset loaders in this pass must return deterministic
-  placeholders; real asset loading belongs to the execution/analyzer pass.
+  placeholders. The Vector helper receives a manifest of asset paths and serves
+  each declared external file through its local resource handler. CEP forwards
+  paths and receives image dimensions and render metadata. Run
+  `node scripts/check-analysis-process.mjs <helper>` to exercise external JSON
+  and images over 24 MiB, cancellation, and process cleanup.
 
 ## Notes
 

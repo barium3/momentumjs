@@ -7,6 +7,8 @@
 #include "rendering/bitmap/planning/planner.h"
 #include "rendering/software/rasterizer.h"
 #include "rendering/software/text.h"
+#include "text_fallback_cases.h"
+#include "path_rendering_cases.h"
 
 namespace {
 
@@ -87,6 +89,8 @@ void AssertPixel(const PF_Pixel& actual, const PF_Pixel& expected) {
 
 int main() {
   using namespace momentum;
+  if (path_tests::Run()) return 1;
+  text_fallback_tests::Run();
 
   {
     const SceneCommand command = MakeBoxTextCommand(0.0);

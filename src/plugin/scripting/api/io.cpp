@@ -21,31 +21,6 @@ std::string NormalizeIoSource(const std::string& value) {
   return source;
 }
 
-std::string ResolveIoPath(const std::string& source) {
-  const std::filesystem::path sourcePath(source);
-  if (sourcePath.is_absolute()) {
-    return sourcePath.lexically_normal().string();
-  }
-
-  const std::string runtimeDirectory = runtime_internal::GetRuntimeDirectoryPath();
-  if (runtimeDirectory.empty()) {
-    return sourcePath.lexically_normal().string();
-  }
-
-  const std::filesystem::path runtimePath(runtimeDirectory);
-  const std::vector<std::filesystem::path> candidates = {
-    runtimePath / sourcePath,
-    runtimePath / "user" / sourcePath,
-  };
-  for (const auto& candidate : candidates) {
-    const std::string resolved = candidate.lexically_normal().string();
-    if (runtime_internal::FileExists(resolved)) {
-      return resolved;
-    }
-  }
-  return candidates.front().lexically_normal().string();
-}
-
 JSValueRef MakeJsString(JSContextRef ctx, const std::string& value) {
   JSStringRef stringValue = JSStringCreateWithUTF8CString(value.c_str());
   JSValueRef result = JSValueMakeString(ctx, stringValue);
@@ -105,7 +80,7 @@ std::optional<std::vector<unsigned char>> ReadBinaryFile(const std::string& path
     return std::nullopt;
   }
 
-  std::ifstream stream(path.c_str(), std::ios::in | std::ios::binary);
+  std::ifstream stream(std::filesystem::u8path(path), std::ios::in | std::ios::binary);
   if (!stream.is_open()) {
     return std::nullopt;
   }
@@ -1056,7 +1031,7 @@ JSValueRef JsMomentumNativeLoadJSON(
   (void)exception;
   const std::string source =
     argumentCount > 0 ? NormalizeIoSource(JsValueToStdString(ctx, arguments[0])) : "";
-  const std::string path = ResolveIoPath(source);
+  const std::string path = runtime_internal::ResolveAssetPath(source);
   JSObjectRef descriptor = MakeLoadDescriptor(ctx, source, path);
 
   const auto text = runtime_internal::ReadTextFile(path);
@@ -1093,7 +1068,7 @@ JSValueRef JsMomentumNativeLoadStrings(
   (void)exception;
   const std::string source =
     argumentCount > 0 ? NormalizeIoSource(JsValueToStdString(ctx, arguments[0])) : "";
-  const std::string path = ResolveIoPath(source);
+  const std::string path = runtime_internal::ResolveAssetPath(source);
   JSObjectRef descriptor = MakeLoadDescriptor(ctx, source, path);
 
   const auto text = runtime_internal::ReadTextFile(path);
@@ -1121,7 +1096,7 @@ JSValueRef JsMomentumNativeLoadBytes(
   (void)exception;
   const std::string source =
     argumentCount > 0 ? NormalizeIoSource(JsValueToStdString(ctx, arguments[0])) : "";
-  const std::string path = ResolveIoPath(source);
+  const std::string path = runtime_internal::ResolveAssetPath(source);
   JSObjectRef descriptor = MakeLoadDescriptor(ctx, source, path);
 
   const auto bytes = ReadBinaryFile(path);
@@ -1149,7 +1124,7 @@ JSValueRef JsMomentumNativeLoadTable(
   (void)exception;
   const std::string source =
     argumentCount > 0 ? NormalizeIoSource(JsValueToStdString(ctx, arguments[0])) : "";
-  const std::string path = ResolveIoPath(source);
+  const std::string path = runtime_internal::ResolveAssetPath(source);
   const TableParseOptions options =
     argumentCount > 1 ? ParseTableOptions(ctx, arguments[1]) : TableParseOptions();
 
@@ -1199,7 +1174,7 @@ JSValueRef JsMomentumNativeLoadXML(
   (void)exception;
   const std::string source =
     argumentCount > 0 ? NormalizeIoSource(JsValueToStdString(ctx, arguments[0])) : "";
-  const std::string path = ResolveIoPath(source);
+  const std::string path = runtime_internal::ResolveAssetPath(source);
   JSObjectRef descriptor = MakeLoadDescriptor(ctx, source, path);
 
   const auto text = runtime_internal::ReadTextFile(path);

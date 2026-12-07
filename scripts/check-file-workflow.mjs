@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import vm from "node:vm";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
@@ -366,6 +369,57 @@ const hostContext = createContext({
 vm.runInNewContext(read("js/ui/files/fileSystem.js"), hostContext, {
   filename: "fileSystem.js",
 });
+
+for (const path of ["Futura.ttc", "archive.zip", "photo.png", "movie.mov", "unknown.xyz"]) {
+  assert.equal(FileTypes.isEditableText(path), false);
+  assert.throws(() => hostContext.fileSystem.writeTextFileNow("/user/" + path, ""), /read-only/);
+}
+assert.equal(cepTextWrites.length, 0);
+const fixture = mkdtempSync(join(tmpdir(), "momentum-file-"));
+const fontPath = join(fixture, "Futura.ttc");
+const written = hostContext.cep.fs.writeFile;
+try {
+  copyFileSync(new URL("../user/examples/font/Futura.ttc", import.meta.url), fontPath);
+  const digest = () => createHash("sha256").update(readFileSync(fontPath)).digest("hex");
+  const originalDigest = digest();
+  hostContext.cep.fs.writeFile = (path, contents) => { writeFileSync(path, contents); return { err: 0 }; };
+  activeContext.fileSystem.writeTextFileNow = hostContext.fileSystem.writeTextFileNow;
+  activeContext.fileSystem.readTextFile = path => Promise.resolve(readFileSync(path, "utf8"));
+  await activeContext.activeFile.open(fontPath);
+  assert.equal(activeEditorReadOnly, true);
+  activeEditorChange();
+  activeFileHandlers.pagehide();
+  await activeFileHandlers.blur();
+  assert.throws(() => hostContext.fileSystem.writeTextFileNow(fontPath, "edited"), /read-only/);
+  const jsonPath = join(fixture, "data.json");
+  writeFileSync(jsonPath, "{}");
+  await activeContext.activeFile.open(jsonPath);
+  assert.equal(activeEditorReadOnly, false);
+  activeModel.value = '{"value":1}';
+  activeEditorChange();
+  activeFileHandlers.beforeunload();
+  assert.equal(readFileSync(jsonPath, "utf8"), activeModel.value);
+  const csvPath = join(fixture, "table.csv");
+  writeFileSync(csvPath, "a,b");
+  await activeContext.activeFile.open(csvPath);
+  activeModel.value = "2,3";
+  activeEditorChange();
+  await activeFileHandlers.blur();
+  assert.equal(readFileSync(csvPath, "utf8"), "2,3");
+  const unknownPath = join(fixture, "asset.unknown");
+  const bytes = Buffer.from([0, 0xff, 0x19, 0x21]);
+  writeFileSync(unknownPath, bytes);
+  await activeContext.activeFile.open(unknownPath);
+  activeEditorChange();
+  activeFileHandlers.beforeunload();
+  await activeContext.activeFile.open(jsonPath);
+  assert.deepEqual(readFileSync(unknownPath), bytes);
+  assert.equal(digest(), originalDigest);
+} finally {
+  hostContext.cep.fs.writeFile = written;
+  rmSync(fixture, { recursive: true, force: true });
+}
+assert.equal(FileTypes.isEditableText("data.json"), true);
 
 const syncWriteResult = hostContext.fileSystem.writeTextFileNow(
   "/项目 目录/立即 保存.js",

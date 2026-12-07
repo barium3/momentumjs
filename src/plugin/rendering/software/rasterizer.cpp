@@ -1,4 +1,6 @@
 #include "rendering/software/rasterizer.h"
+#include "rendering/software/stroke_mesh.h"
+#include "rendering/bitmap/planning/geometry.h"
 #include "common/math_constants.h"
 #include "rendering/software/internal.h"
 #include "rendering/software/image.h"
@@ -481,11 +483,11 @@ void DrawRectTransformedAt(
     {0.75, 0.75},
   };
 
-  for (A_long py = static_cast<A_long>(std::floor(minY)); py <= static_cast<A_long>(std::ceil(maxY)); ++py) {
+  for (A_long py = static_cast<A_long>(std::max(0.0,std::min(double(output->height),std::floor(minY)))); py < static_cast<A_long>(std::max(0.0,std::min(double(output->height),std::ceil(maxY)))); ++py) {
     if (CpuRenderCancellationRequested()) {
       return;
     }
-    for (A_long px = static_cast<A_long>(std::floor(minX)); px <= static_cast<A_long>(std::ceil(maxX)); ++px) {
+    for (A_long px = static_cast<A_long>(std::max(0.0,std::min(double(output->width),std::floor(minX)))); px < static_cast<A_long>(std::max(0.0,std::min(double(output->width),std::ceil(maxX)))); ++px) {
       int strokeSamples = 0;
       int fillSamples = 0;
       for (int sample = 0; sample < 4; ++sample) {
@@ -568,11 +570,11 @@ void DrawLineAt(
   const double minY = std::min(y1, y2) - halfWidth - extension - 1.0;
   const double maxY = std::max(y1, y2) + halfWidth + extension + 1.0;
 
-  for (A_long py = static_cast<A_long>(std::floor(minY)); py <= static_cast<A_long>(std::ceil(maxY)); ++py) {
+  for (A_long py = static_cast<A_long>(std::max(0.0,std::min(double(output->height),std::floor(minY)))); py < static_cast<A_long>(std::max(0.0,std::min(double(output->height),std::ceil(maxY)))); ++py) {
     if (CpuRenderCancellationRequested()) {
       return;
     }
-    for (A_long px = static_cast<A_long>(std::floor(minX)); px <= static_cast<A_long>(std::ceil(maxX)); ++px) {
+    for (A_long px = static_cast<A_long>(std::max(0.0,std::min(double(output->width),std::floor(minX)))); px < static_cast<A_long>(std::max(0.0,std::min(double(output->width),std::ceil(maxX)))); ++px) {
       const double coverage = SampleCoverageAtPixel(px, py, [&](double sampleX, double sampleY) {
         double sampleDistance = 0.0;
         if (length <= 1e-9) {
@@ -681,47 +683,28 @@ void DrawPointTransformedAt(
   );
 }
 
-template <typename PixelType>
-bool PointInPolygon(const std::vector<std::pair<double, double>>& vertices, double x, double y) {
-  if (vertices.size() < 3) {
-    return false;
+int PolygonWinding(const std::vector<std::pair<double,double>>& vertices,double x,double y) {
+  int winding=0;
+  for(std::size_t i=0;i<vertices.size();++i) {
+    const auto a=vertices[i],b=vertices[(i+1)%vertices.size()];
+    const double side=(b.first-a.first)*(y-a.second)-(b.second-a.second)*(x-a.first);
+    if(a.second<=y && b.second>y && side>0) ++winding;
+    if(a.second>y && b.second<=y && side<0) --winding;
   }
-
-  bool inside = false;
-  for (std::size_t i = 0, j = vertices.size() - 1; i < vertices.size(); j = i++) {
-    const double xi = vertices[i].first;
-    const double yi = vertices[i].second;
-    const double xj = vertices[j].first;
-    const double yj = vertices[j].second;
-    const bool intersects =
-      ((yi > y) != (yj > y)) &&
-      (x < (xj - xi) * (y - yi) / ((yj - yi) == 0.0 ? 1e-9 : (yj - yi)) + xi);
-    if (intersects) {
-      inside = !inside;
-    }
-  }
-
-  return inside;
+  return winding;
 }
 
 template <typename PixelType>
-bool PointInPolygonWithContours(
-  const std::vector<std::pair<double, double>>& outerVertices,
-  const std::vector<std::vector<std::pair<double, double>>>& contourVertices,
-  double x,
-  double y
-) {
-  bool inside = PointInPolygon<PixelType>(outerVertices, x, y);
-  if (!inside) {
-    return false;
-  }
+bool PointInPolygon(const std::vector<std::pair<double,double>>& vertices,double x,double y) {
+  return PolygonWinding(vertices,x,y)!=0;
+}
 
-  for (std::size_t index = 0; index < contourVertices.size(); ++index) {
-    if (PointInPolygon<PixelType>(contourVertices[index], x, y)) {
-      inside = !inside;
-    }
-  }
-  return inside;
+template <typename PixelType>
+bool PointInPolygonWithContours(const std::vector<std::pair<double,double>>& outer,
+  const std::vector<std::vector<std::pair<double,double>>>& contours,double x,double y) {
+  int winding=PolygonWinding(outer,x,y);
+  for(const auto& contour:contours) winding+=PolygonWinding(contour,x,y);
+  return winding!=0;
 }
 
 double PolygonWithContoursCoverageAt(
@@ -1468,177 +1451,12 @@ void DrawPolygonTransformedAt(
   double strokeEraseStrength
 );
 
-struct FlattenedPathSubpath {
-  std::vector<std::pair<double, double>> vertices;
-  bool closed = false;
-  bool isContour = false;
-};
+using FlattenedPathSubpath = bitmap::planning::geometry::FlattenedPath;
 
-double DistanceSquaredToSegment(
-  const std::pair<double, double>& point,
-  const std::pair<double, double>& start,
-  const std::pair<double, double>& end
-) {
-  const double dx = end.first - start.first;
-  const double dy = end.second - start.second;
-  const double lengthSquared = dx * dx + dy * dy;
-  if (lengthSquared <= 1e-9) {
-    const double px = point.first - start.first;
-    const double py = point.second - start.second;
-    return px * px + py * py;
-  }
-  const double t = std::max(0.0, std::min(1.0,
-    ((point.first - start.first) * dx + (point.second - start.second) * dy) / lengthSquared
-  ));
-  const double projX = start.first + dx * t;
-  const double projY = start.second + dy * t;
-  const double offX = point.first - projX;
-  const double offY = point.second - projY;
-  return offX * offX + offY * offY;
-}
-
-void FlattenQuadraticRecursive(
-  std::vector<std::pair<double, double>>* vertices,
-  const std::pair<double, double>& p0,
-  const std::pair<double, double>& c,
-  const std::pair<double, double>& p1,
-  double toleranceSquared,
-  int depth
-) {
-  if (!vertices) {
-    return;
-  }
-  const double deviation = DistanceSquaredToSegment(c, p0, p1);
-  if (deviation <= toleranceSquared || depth >= 12) {
-    vertices->push_back(p1);
-    return;
-  }
-
-  const std::pair<double, double> p0c = std::make_pair((p0.first + c.first) * 0.5, (p0.second + c.second) * 0.5);
-  const std::pair<double, double> cp1 = std::make_pair((c.first + p1.first) * 0.5, (c.second + p1.second) * 0.5);
-  const std::pair<double, double> mid = std::make_pair((p0c.first + cp1.first) * 0.5, (p0c.second + cp1.second) * 0.5);
-  FlattenQuadraticRecursive(vertices, p0, p0c, mid, toleranceSquared, depth + 1);
-  FlattenQuadraticRecursive(vertices, mid, cp1, p1, toleranceSquared, depth + 1);
-}
-
-void FlattenCubicRecursive(
-  std::vector<std::pair<double, double>>* vertices,
-  const std::pair<double, double>& p0,
-  const std::pair<double, double>& c1,
-  const std::pair<double, double>& c2,
-  const std::pair<double, double>& p1,
-  double toleranceSquared,
-  int depth
-) {
-  if (!vertices) {
-    return;
-  }
-  const double deviation = std::max(
-    DistanceSquaredToSegment(c1, p0, p1),
-    DistanceSquaredToSegment(c2, p0, p1)
-  );
-  if (deviation <= toleranceSquared || depth >= 12) {
-    vertices->push_back(p1);
-    return;
-  }
-
-  const std::pair<double, double> p01 = std::make_pair((p0.first + c1.first) * 0.5, (p0.second + c1.second) * 0.5);
-  const std::pair<double, double> p12 = std::make_pair((c1.first + c2.first) * 0.5, (c1.second + c2.second) * 0.5);
-  const std::pair<double, double> p23 = std::make_pair((c2.first + p1.first) * 0.5, (c2.second + p1.second) * 0.5);
-  const std::pair<double, double> p012 = std::make_pair((p01.first + p12.first) * 0.5, (p01.second + p12.second) * 0.5);
-  const std::pair<double, double> p123 = std::make_pair((p12.first + p23.first) * 0.5, (p12.second + p23.second) * 0.5);
-  const std::pair<double, double> mid = std::make_pair((p012.first + p123.first) * 0.5, (p012.second + p123.second) * 0.5);
-  FlattenCubicRecursive(vertices, p0, p01, p012, mid, toleranceSquared, depth + 1);
-  FlattenCubicRecursive(vertices, mid, p123, p23, p1, toleranceSquared, depth + 1);
-}
-
-std::pair<double, double> ResolveAndTransformPoint(
-  PF_LayerDef* output,
-  const Transform2D& transform,
-  const VertexSpec& vertex
-) {
-  double tx = 0.0;
-  double ty = 0.0;
-  ApplyTransform(
-    transform,
-    ResolveScalarSpec(vertex.x, output),
-    ResolveScalarSpec(vertex.y, output),
-    &tx,
-    &ty
-  );
-  return std::make_pair(tx, ty);
-}
-
-FlattenedPathSubpath FlattenPathSubpath(
-  PF_LayerDef* output,
-  const Transform2D& transform,
-  const PathSubpath& source
-) {
-  FlattenedPathSubpath flattened;
-  flattened.isContour = source.isContour;
-  if (!output) {
-    return flattened;
-  }
-
-  constexpr double kPathFlatnessTolerance = 0.35;
-  const double toleranceSquared = kPathFlatnessTolerance * kPathFlatnessTolerance;
-  std::pair<double, double> current(0.0, 0.0);
-  std::pair<double, double> start(0.0, 0.0);
-  bool hasCurrent = false;
-
-  for (std::size_t index = 0; index < source.segments.size(); ++index) {
-    const PathSegment& segment = source.segments[index];
-    switch (segment.type) {
-      case PATH_SEGMENT_MOVE_TO: {
-        current = ResolveAndTransformPoint(output, transform, segment.point);
-        start = current;
-        flattened.vertices.push_back(current);
-        hasCurrent = true;
-        break;
-      }
-      case PATH_SEGMENT_LINE_TO: {
-        if (!hasCurrent) {
-          current = ResolveAndTransformPoint(output, transform, segment.point);
-          start = current;
-          flattened.vertices.push_back(current);
-          hasCurrent = true;
-          break;
-        }
-        current = ResolveAndTransformPoint(output, transform, segment.point);
-        flattened.vertices.push_back(current);
-        break;
-      }
-      case PATH_SEGMENT_QUADRATIC_TO: {
-        if (!hasCurrent) {
-          break;
-        }
-        const std::pair<double, double> control = ResolveAndTransformPoint(output, transform, segment.control1);
-        const std::pair<double, double> endpoint = ResolveAndTransformPoint(output, transform, segment.point);
-        FlattenQuadraticRecursive(&flattened.vertices, current, control, endpoint, toleranceSquared, 0);
-        current = endpoint;
-        break;
-      }
-      case PATH_SEGMENT_CUBIC_TO: {
-        if (!hasCurrent) {
-          break;
-        }
-        const std::pair<double, double> control1 = ResolveAndTransformPoint(output, transform, segment.control1);
-        const std::pair<double, double> control2 = ResolveAndTransformPoint(output, transform, segment.control2);
-        const std::pair<double, double> endpoint = ResolveAndTransformPoint(output, transform, segment.point);
-        FlattenCubicRecursive(&flattened.vertices, current, control1, control2, endpoint, toleranceSquared, 0);
-        current = endpoint;
-        break;
-      }
-      case PATH_SEGMENT_CLOSE:
-        flattened.closed = true;
-        current = start;
-        break;
-      default:
-        break;
-    }
-  }
-
-  return flattened;
+FlattenedPathSubpath FlattenPathSubpath(PF_LayerDef* output, const Transform2D& transform, const PathSubpath& source) {
+  auto path = bitmap::planning::geometry::FlattenPath(output, transform, source);
+  bitmap::planning::geometry::Normalize(&path);
+  return path;
 }
 
 std::vector<VertexSpec> PairsToVertexSpecs(const std::vector<std::pair<double, double>>& points) {
@@ -1651,105 +1469,61 @@ std::vector<VertexSpec> PairsToVertexSpecs(const std::vector<std::pair<double, d
 }
 
 template <typename PixelType>
+void DrawStrokePieces(PF_LayerDef* output, const PixelType& color,
+  const stroke_mesh::Pieces& pieces, bool erase, double eraseStrength) {
+  if (pieces.empty()) return;
+  double minX=pieces[0].minX, minY=pieces[0].minY, maxX=pieces[0].maxX, maxY=pieces[0].maxY;
+  for (const auto& piece:pieces) {
+    minX=std::min(minX,piece.minX);minY=std::min(minY,piece.minY);
+    maxX=std::max(maxX,piece.maxX);maxY=std::max(maxY,piece.maxY);
+  }
+  // Clamp in floating point before conversion: animated off-canvas geometry can
+  // be arbitrarily far away, and must not overflow or cause unbounded loops.
+  const A_long x0=static_cast<A_long>(std::max(0.0,std::min(double(output->width),std::floor(minX))));
+  const A_long y0=static_cast<A_long>(std::max(0.0,std::min(double(output->height),std::floor(minY))));
+  const A_long x1=static_cast<A_long>(std::max(0.0,std::min(double(output->width),std::ceil(maxX))));
+  const A_long y1=static_cast<A_long>(std::max(0.0,std::min(double(output->height),std::ceil(maxY))));
+  for(A_long y=y0;y<y1;++y) {
+    if(CpuRenderCancellationRequested()) return;
+    for(A_long x=x0;x<x1;++x) {
+      const double coverage=SampleCoverageAtPixel(x,y,[&](double sx,double sy) {
+        return stroke_mesh::Contains(pieces,{sx,sy})?1.0:0.0;
+      });
+      if(coverage>0) BlendPixel(output,x,y,color,coverage,erase,eraseStrength);
+    }
+  }
+}
+
+template <typename PixelType>
 void DrawPathTransformedAt(
-  PF_LayerDef* output,
-  const PixelType* fillColor,
-  const PixelType* strokeColor,
-  const VectorPath& path,
-  double strokeWeight,
-  int strokeCap,
-  int strokeJoin,
-  const Transform2D& transform,
-  bool fillErase,
-  double fillEraseStrength,
-  bool strokeErase,
-  double strokeEraseStrength
+  PF_LayerDef* output, const PixelType* fillColor, const PixelType* strokeColor,
+  const VectorPath& path, double strokeWeight, int strokeCap, int strokeJoin,
+  const Transform2D& transform, bool fillErase, double fillEraseStrength,
+  bool strokeErase, double strokeEraseStrength
 ) {
-  if (!output || path.subpaths.empty()) {
-    return;
-  }
-
+  if(!output) return;
   std::vector<FlattenedPathSubpath> flattened;
-  flattened.reserve(path.subpaths.size());
-  for (std::size_t index = 0; index < path.subpaths.size(); ++index) {
-    FlattenedPathSubpath subpath = FlattenPathSubpath(output, transform, path.subpaths[index]);
-    if (!subpath.vertices.empty()) {
-      flattened.push_back(subpath);
-    }
+  stroke_mesh::Pieces strokes;
+  for(const auto& source:path.subpaths) {
+    auto subpath=FlattenPathSubpath(output,transform,source);
+    if(strokeColor) stroke_mesh::AppendTransformed(subpath.vertices,subpath.closed,
+      strokeWeight*0.5,strokeCap,strokeJoin,transform,&strokes);
+    if(!subpath.vertices.empty()) flattened.push_back(std::move(subpath));
   }
-  if (flattened.empty()) {
-    return;
+  for(std::size_t i=0;i<flattened.size();++i) {
+    const auto& subpath=flattened[i];
+    if(!fillColor || !subpath.closed || subpath.vertices.size()<3) continue;
+    std::vector<std::vector<VertexSpec>> contours;
+    std::size_t next=i+1;
+    while(next<flattened.size() && flattened[next].isContour) {
+      contours.push_back(PairsToVertexSpecs(flattened[next].vertices));++next;
+    }
+    DrawPolygonTransformedAt(output,fillColor,static_cast<const PixelType*>(nullptr),
+      PairsToVertexSpecs(subpath.vertices),contours,true,strokeWeight,strokeCap,strokeJoin,
+      MakeIdentityTransform(),fillErase,fillEraseStrength,strokeErase,strokeEraseStrength);
+    i=next-1;
   }
-
-  const Transform2D identity = MakeIdentityTransform();
-  for (std::size_t index = 0; index < flattened.size(); ++index) {
-    const FlattenedPathSubpath& subpath = flattened[index];
-    if (subpath.closed && !subpath.isContour && subpath.vertices.size() >= 3) {
-      std::vector<std::vector<VertexSpec>> contourSpecs;
-      std::size_t contourIndex = index + 1;
-      for (; contourIndex < flattened.size(); ++contourIndex) {
-        const FlattenedPathSubpath& contour = flattened[contourIndex];
-        if (!contour.isContour || !contour.closed || contour.vertices.size() < 3) {
-          break;
-        }
-        contourSpecs.push_back(PairsToVertexSpecs(contour.vertices));
-      }
-
-      DrawPolygonTransformedAt(
-        output,
-        fillColor,
-        strokeColor,
-        PairsToVertexSpecs(subpath.vertices),
-        contourSpecs,
-        true,
-        strokeWeight,
-        strokeCap,
-        strokeJoin,
-        identity,
-        fillErase,
-        fillEraseStrength,
-        strokeErase,
-        strokeEraseStrength
-      );
-      index = contourIndex - 1;
-      continue;
-    }
-
-    if (subpath.vertices.size() == 1) {
-      if (strokeColor) {
-        DrawPointTransformedAt(
-          output,
-          *strokeColor,
-          subpath.vertices[0].first,
-          subpath.vertices[0].second,
-          strokeWeight,
-          identity,
-          strokeErase,
-          strokeEraseStrength
-        );
-      }
-      continue;
-    }
-
-    if (subpath.vertices.size() >= 2 && strokeColor) {
-      DrawPolygonTransformedAt(
-        output,
-        static_cast<const PixelType*>(NULL),
-        strokeColor,
-        PairsToVertexSpecs(subpath.vertices),
-        std::vector<std::vector<VertexSpec>>(),
-        subpath.closed,
-        strokeWeight,
-        strokeCap,
-        strokeJoin,
-        identity,
-        false,
-        1.0,
-        strokeErase,
-        strokeEraseStrength
-      );
-    }
-  }
+  if(strokeColor) DrawStrokePieces(output,*strokeColor,strokes,strokeErase,strokeEraseStrength);
 }
 
 template <typename PixelType>
@@ -1819,11 +1593,11 @@ void DrawPolygonTransformedAt(
   }
 
   if (fillColor && transformedVertices.size() >= 3) {
-    for (A_long py = static_cast<A_long>(std::floor(minY)); py <= static_cast<A_long>(std::ceil(maxY)); ++py) {
+    for (A_long py = static_cast<A_long>(std::max(0.0,std::min(double(output->height),std::floor(minY)))); py < static_cast<A_long>(std::max(0.0,std::min(double(output->height),std::ceil(maxY)))); ++py) {
       if (CpuRenderCancellationRequested()) {
         return;
       }
-      for (A_long px = static_cast<A_long>(std::floor(minX)); px <= static_cast<A_long>(std::ceil(maxX)); ++px) {
+      for (A_long px = static_cast<A_long>(std::max(0.0,std::min(double(output->width),std::floor(minX)))); px < static_cast<A_long>(std::max(0.0,std::min(double(output->width),std::ceil(maxX)))); ++px) {
         const double coverage = SampleCoverageAtPixel(px, py, [&](double sampleX, double sampleY) {
           return PointInPolygonWithContours<PixelType>(
                    transformedVertices,
@@ -1919,39 +1693,54 @@ PF_Pixel ApplyTintToPixel(const PF_Pixel& pixel, const PF_Pixel& tint) {
   };
 }
 
+// Offscreen graphics capture an immutable scene. Resolve its pixels once per
+// enclosing scene, preserving both previously captured versions and masks.
+class SceneImageResolver {
+ public:
+  explicit SceneImageResolver(const ScenePayload& scene) : scene_(scene) {}
+
+  const RuntimeImageAsset* Resolve(int id) {
+    const auto it = scene_.imageAssets.find(id);
+    if (it == scene_.imageAssets.end() || !it->second.loaded) return nullptr;
+    const auto& asset = it->second;
+    if (!asset.sceneBacked || !asset.sceneSource) return &asset;
+    if (const auto cached = images_.find(id); cached != images_.end()) return &cached->second;
+    if (asset.width <= 0 || asset.height <= 0) return nullptr;
+    std::vector<PF_Pixel> pixels(static_cast<std::size_t>(asset.width) * asset.height);
+    ApplySceneToRaster8(&pixels, asset.width, asset.height, *asset.sceneSource);
+    auto result = images_.emplace(id, asset).first;
+    ReplaceImagePixels(&result->second, std::move(pixels));
+    return &result->second;
+  }
+
+ private:
+  const ScenePayload& scene_;
+  std::unordered_map<int, RuntimeImageAsset> images_;
+};
+
 template <typename PixelType>
-void RenderDrawableCommand(PF_LayerDef* output, const ScenePayload& scene, const SceneCommand& command) {
+void RenderDrawableCommand(PF_LayerDef* output, SceneImageResolver& images, const SceneCommand& command) {
   if (!output) {
     return;
   }
 
   if (command.type == "point" && command.hasStroke) {
     const PixelType strokeColor = ToRenderPixel<PixelType>(command.stroke);
-    DrawPointTransformedAt(
-      output,
-      strokeColor,
-      ResolveScalarSpec(command.x, output),
-      ResolveScalarSpec(command.y, output),
-      command.strokeWeight,
-      command.transform,
-      command.eraseStroke,
-      command.eraseStrokeStrength
-    );
+    double x=0,y=0;
+    ApplyTransform(command.transform,ResolveScalarSpec(command.x,output),ResolveScalarSpec(command.y,output),&x,&y);
+    stroke_mesh::Pieces pieces;
+    stroke_mesh::AppendTransformed({{x,y}},false,command.strokeWeight*0.5,
+      command.strokeCap,command.strokeJoin,command.transform,&pieces);
+    DrawStrokePieces(output,strokeColor,pieces,command.eraseStroke,command.eraseStrokeStrength);
   } else if (command.type == "line" && command.hasStroke) {
     const PixelType strokeColor = ToRenderPixel<PixelType>(command.stroke);
-    DrawLineTransformedAt(
-      output,
-      strokeColor,
-      ResolveScalarSpec(command.x1, output),
-      ResolveScalarSpec(command.y1, output),
-      ResolveScalarSpec(command.x2, output),
-      ResolveScalarSpec(command.y2, output),
-      command.strokeWeight,
-      command.strokeCap,
-      command.transform,
-      command.eraseStroke,
-      command.eraseStrokeStrength
-    );
+    double x1=0,y1=0,x2=0,y2=0;
+    ApplyTransform(command.transform,ResolveScalarSpec(command.x1,output),ResolveScalarSpec(command.y1,output),&x1,&y1);
+    ApplyTransform(command.transform,ResolveScalarSpec(command.x2,output),ResolveScalarSpec(command.y2,output),&x2,&y2);
+    stroke_mesh::Pieces pieces;
+    stroke_mesh::AppendTransformed({{x1,y1},{x2,y2}},false,command.strokeWeight*0.5,
+      command.strokeCap,command.strokeJoin,command.transform,&pieces);
+    DrawStrokePieces(output,strokeColor,pieces,command.eraseStroke,command.eraseStrokeStrength);
   } else if (command.type == "path" && (command.hasFill || command.hasStroke)) {
     const PixelType fillColor = ToRenderPixel<PixelType>(command.fill);
     const PixelType strokeColor = ToRenderPixel<PixelType>(command.stroke);
@@ -2008,13 +1797,12 @@ void RenderDrawableCommand(PF_LayerDef* output, const ScenePayload& scene, const
       }
     }
   } else if (command.type == "image" && command.imageId > 0) {
-    const auto imageIt = scene.imageAssets.find(command.imageId);
-    if (imageIt == scene.imageAssets.end() || !imageIt->second.loaded || imageIt->second.width <= 0 ||
-        imageIt->second.height <= 0 || !HasImagePixels(imageIt->second)) {
+    const auto* image = images.Resolve(command.imageId);
+    if (!image || image->width <= 0 || image->height <= 0 || !HasImagePixels(*image)) {
       return;
     }
 
-    const RuntimeImageAsset& asset = imageIt->second;
+    const RuntimeImageAsset& asset = *image;
     double srcX = 0.0;
     double srcY = 0.0;
     double srcWidth = static_cast<double>(asset.width);
@@ -2098,7 +1886,8 @@ void RenderDrawableCommand(PF_LayerDef* output, const ScenePayload& scene, const
 
 std::vector<double> BuildClipMask(
   const std::vector<SceneCommand>& commands,
-  PF_LayerDef* output
+  PF_LayerDef* output,
+  SceneImageResolver& images
 ) {
   std::vector<double> clipMask;
   if (!output || output->width <= 0 || output->height <= 0) {
@@ -2133,7 +1922,7 @@ std::vector<double> BuildClipMask(
     if (maskCommand.hasStroke) {
       maskCommand.stroke = PF_Pixel{255, 255, 255, 255};
     }
-    RenderDrawableCommand<PF_Pixel>(&maskSurface, ScenePayload(), maskCommand);
+    RenderDrawableCommand<PF_Pixel>(&maskSurface, images, maskCommand);
   }
 
   g_renderCommandState = previousState;
@@ -2171,6 +1960,7 @@ void RenderSceneImpl(
   std::size_t startCommandIndex = 0,
   std::size_t endCommandIndex = std::numeric_limits<std::size_t>::max()
 ) {
+  SceneImageResolver images(scene);
   std::vector<double> currentClipMask;
   std::vector<std::vector<double>> clipMaskStack;
   std::vector<std::size_t> clipBeginIndices;
@@ -2218,9 +2008,8 @@ void RenderSceneImpl(
             command.filterValue
           );
         } else {
-          const auto mask = scene.imageAssets.find(command.maskImageId);
-          if (mask != scene.imageAssets.end()) {
-            applied = ApplyMaskToImageAsset(&canvasAsset, mask->second);
+          if (const auto* mask = images.Resolve(command.maskImageId)) {
+            applied = ApplyMaskToImageAsset(&canvasAsset, *mask);
           }
         }
         if (applied) {
@@ -2271,7 +2060,7 @@ void RenderSceneImpl(
             clipCommands.push_back(scene.commands[clipIndex]);
           }
         }
-        IntersectClipMask(&currentClipMask, BuildClipMask(clipCommands, output), invert);
+        IntersectClipMask(&currentClipMask, BuildClipMask(clipCommands, output, images), invert);
       }
       continue;
     }
@@ -2325,7 +2114,7 @@ void RenderSceneImpl(
     if (command.blendMode == BLEND_MODE_REPLACE) {
       FillBackground(output, TransparentPixel<PixelType>());
     }
-    RenderDrawableCommand<PixelType>(output, scene, command);
+    RenderDrawableCommand<PixelType>(output, images, command);
   }
 
   g_renderCommandState = previousState;

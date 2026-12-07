@@ -193,7 +193,7 @@ function _momentumSelectLayerAndEffect(comp, layer, effect) {
 }
 
 var _MOMENTUM_CONTROLLER_SLOT_COUNT = 16;
-var _MOMENTUM_NATIVE_CONTROLLER_PARAMS_PER_SLOT = 7;
+var _MOMENTUM_NATIVE_CONTROLLER_PARAMS_PER_SLOT = 8;
 var _MOMENTUM_NATIVE_CODE_SNAPSHOT_PARAM_INDEX = 2;
 var _MOMENTUM_NATIVE_RESTART_CUE_PARAM_INDEX = 3;
 var _MOMENTUM_NATIVE_CONTROLLER_SLOT_BASE_INDEX = 4;
@@ -501,6 +501,9 @@ function applyMomentum(encodedPayload) {
     app.newProject();
   }
 
+  // Validate and resolve before creating any project items.
+  try { MomentumGetterSources.prepare(payload); }
+  catch (sourceError) { return "Error: " + String(sourceError.message || sourceError); }
   app.beginUndoGroup("Apply Momentum Bitmap");
   try {
     var warnings = [];

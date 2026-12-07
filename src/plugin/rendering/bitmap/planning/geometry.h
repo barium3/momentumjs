@@ -64,6 +64,11 @@ void AddPolylineStroke(
   BitmapDrawPlan* plan
 );
 
+void AddPathStroke(const std::vector<FlattenedPath>& paths, double halfWidth,
+  int strokeCap, int strokeJoin, const PF_Pixel& color, BitmapDrawPlan* plan,
+  const Transform2D& transform = Transform2D{});
+bool IsSimplePolygon(const std::vector<Point>& vertices);
+
 }  // namespace geometry
 }  // namespace planning
 }  // namespace bitmap

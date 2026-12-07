@@ -21,6 +21,18 @@ if(APPLE)
   enable_language(OBJCXX)
 endif()
 
+if(APPLE)
+  add_executable(MomentumAnalysis src/analysis/macos.mm)
+  target_compile_options(MomentumAnalysis PRIVATE -fobjc-arc)
+  target_link_libraries(MomentumAnalysis PRIVATE "-framework AppKit" "-framework WebKit")
+elseif(WIN32)
+  find_package(unofficial-webview2 CONFIG REQUIRED)
+  add_executable(MomentumAnalysis WIN32 src/analysis/windows.cpp)
+  target_compile_features(MomentumAnalysis PRIVATE cxx_std_17)
+  target_compile_definitions(MomentumAnalysis PRIVATE UNICODE _UNICODE)
+  target_link_libraries(MomentumAnalysis PRIVATE unofficial::webview2::webview2 ole32 shell32 user32 shlwapi version windowsapp)
+endif()
+
 set(MOMENTUM_PLUGIN_NAME Momentum)
 
 if(WIN32 OR (APPLE AND DEFINED VCPKG_TARGET_TRIPLET))
@@ -47,6 +59,12 @@ elseif(APPLE)
   )
 endif()
 
+if(APPLE)
+  list(APPEND MOMENTUM_TEXT_LIBRARIES "-framework CoreText")
+elseif(WIN32)
+  list(APPEND MOMENTUM_TEXT_LIBRARIES dwrite)
+endif()
+
 if(WIN32)
   find_package(boost_multiprecision CONFIG REQUIRED)
   find_package(qjs CONFIG REQUIRED)
@@ -66,6 +84,7 @@ set(AE_SDK_ROOT "$ENV{AE_SDK_ROOT}")
 set(MOMENTUM_HOST_SOURCES
   src/plugin/host/entry.cpp
   src/plugin/host/effect/code_editor.cpp
+  src/plugin/host/effect/getter_ui.cpp
   src/plugin/host/effect/events.cpp
   src/plugin/host/effect/parameters.cpp
   src/plugin/host/effect/render.cpp
@@ -78,6 +97,10 @@ set(MOMENTUM_HOST_SOURCES
 
 set(MOMENTUM_CONTROLLER_SOURCES
   src/plugin/controllers/schema.cpp
+  src/plugin/controllers/getter_binding.cpp
+  src/plugin/controllers/getter_codec.cpp
+  src/plugin/controllers/getter_sampling.cpp
+  src/plugin/controllers/getter_native.cpp
 )
 
 set(MOMENTUM_RENDERING_SOURCES
@@ -91,6 +114,7 @@ set(MOMENTUM_RENDERING_SOURCES
   src/plugin/rendering/software/rasterizer.cpp
   src/plugin/rendering/software/image.cpp
   src/plugin/rendering/software/text.cpp
+  src/plugin/rendering/software/font_fallback.cpp
 )
 
 set(MOMENTUM_SCRIPTING_SOURCES
@@ -198,6 +222,8 @@ if(WIN32)
   )
 
   target_sources(${MOMENTUM_PLUGIN_NAME} PRIVATE
+    src/plugin/platform/windows/native_menu.cpp
+    src/plugin/platform/windows/getter_preview_wheel.cpp
     src/plugin/platform/windows/javascriptcore_compat.cpp
     src/plugin/rendering/bitmap/backends/cuda/renderer.cpp
     src/plugin/rendering/bitmap/backends/opencl/renderer.cpp
@@ -245,6 +271,8 @@ endif()
 
 if(APPLE)
   target_sources(${MOMENTUM_PLUGIN_NAME} PRIVATE
+    src/plugin/platform/macos/native_menu.mm
+    src/plugin/platform/macos/getter_preview_wheel.mm
     src/plugin/rendering/bitmap/backends/metal/shaders.cpp
     src/plugin/rendering/bitmap/backends/metal/renderer.mm
   )
@@ -275,6 +303,7 @@ target_link_libraries(${MOMENTUM_PLUGIN_NAME} PRIVATE
 
 if(WIN32)
   target_link_libraries(${MOMENTUM_PLUGIN_NAME} PRIVATE
+    user32
     windowscodecs
     ole32
     shell32
@@ -287,6 +316,7 @@ if(APPLE)
   find_library(COREGRAPHICS_FRAMEWORK CoreGraphics REQUIRED)
   find_library(IMAGEIO_FRAMEWORK ImageIO REQUIRED)
   find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
+  find_library(APPKIT_FRAMEWORK AppKit REQUIRED)
   find_library(METAL_FRAMEWORK Metal REQUIRED)
   target_link_libraries(
     ${MOMENTUM_PLUGIN_NAME}
@@ -296,6 +326,7 @@ if(APPLE)
       "${COREGRAPHICS_FRAMEWORK}"
       "${IMAGEIO_FRAMEWORK}"
       "${FOUNDATION_FRAMEWORK}"
+      "${APPKIT_FRAMEWORK}"
       "${METAL_FRAMEWORK}"
   )
 
@@ -332,6 +363,54 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(momentum_frame_sequence_test tests/frame_sequence_test.cpp)
+  target_compile_features(momentum_frame_sequence_test PRIVATE cxx_std_17)
+  target_include_directories(momentum_frame_sequence_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/plugin")
+  add_test(NAME momentum_frame_sequence COMMAND momentum_frame_sequence_test)
+
+  add_executable(momentum_bitmap_plan_lock_test tests/bitmap_plan_lock_test.cpp)
+  target_compile_features(momentum_bitmap_plan_lock_test PRIVATE cxx_std_17)
+  target_include_directories(momentum_bitmap_plan_lock_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/plugin")
+  add_test(NAME momentum_bitmap_plan_lock COMMAND momentum_bitmap_plan_lock_test)
+  add_executable(momentum_getter_data_test
+    tests/getter_data_test.cpp
+    src/plugin/controllers/getter_codec.cpp
+  )
+  target_compile_features(momentum_getter_data_test PRIVATE cxx_std_17)
+  target_include_directories(momentum_getter_data_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/plugin"
+    ${MOMENTUM_PLATFORM_INCLUDE_DIRS}
+    "${AE_SDK_ROOT}/Examples/Headers"
+    "${AE_SDK_ROOT}/Examples/Headers/SP"
+    "${AE_SDK_ROOT}/Examples/Util"
+  )
+  target_compile_definitions(momentum_getter_data_test PRIVATE DYNAMIC_LINK=1)
+  if(APPLE)
+    target_link_libraries(momentum_getter_data_test PRIVATE "${JAVASCRIPTCORE_FRAMEWORK}")
+  elseif(WIN32)
+    target_sources(momentum_getter_data_test PRIVATE src/plugin/platform/windows/javascriptcore_compat.cpp)
+    target_link_libraries(momentum_getter_data_test PRIVATE ${MOMENTUM_SCRIPTING_LIBRARIES})
+  endif()
+  add_test(NAME momentum_getter_data COMMAND momentum_getter_data_test)
+  add_executable(momentum_pixel_buffer_test
+    tests/pixel_buffer_test.cpp
+    src/plugin/scripting/api/bootstrap_scripts.cpp
+    src/plugin/scripting/runtime/javascript.cpp
+  )
+  target_compile_features(momentum_pixel_buffer_test PRIVATE cxx_std_17)
+  target_include_directories(momentum_pixel_buffer_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/plugin" ${MOMENTUM_PLATFORM_INCLUDE_DIRS}
+    "${AE_SDK_ROOT}/Examples/Headers" "${AE_SDK_ROOT}/Examples/Headers/SP"
+    "${AE_SDK_ROOT}/Examples/Util"
+  )
+  target_compile_definitions(momentum_pixel_buffer_test PRIVATE DYNAMIC_LINK=1)
+  if(APPLE)
+    target_link_libraries(momentum_pixel_buffer_test PRIVATE "${JAVASCRIPTCORE_FRAMEWORK}")
+  elseif(WIN32)
+    target_sources(momentum_pixel_buffer_test PRIVATE src/plugin/platform/windows/javascriptcore_compat.cpp)
+    target_link_libraries(momentum_pixel_buffer_test PRIVATE ${MOMENTUM_SCRIPTING_LIBRARIES})
+  endif()
+  add_test(NAME momentum_pixel_buffer COMMAND momentum_pixel_buffer_test)
   add_executable(momentum_canvas_surface_contract_test
     tests/canvas_surface_contract_test.cpp
     src/plugin/rendering/bitmap/planning/planner.cpp
@@ -341,6 +420,7 @@ if(BUILD_TESTING)
     src/plugin/rendering/software/rasterizer.cpp
     src/plugin/rendering/software/image.cpp
     src/plugin/rendering/software/text.cpp
+    src/plugin/rendering/software/font_fallback.cpp
   )
   target_compile_features(momentum_canvas_surface_contract_test PRIVATE cxx_std_17)
   target_include_directories(momentum_canvas_surface_contract_test PRIVATE
@@ -446,6 +526,42 @@ if(BUILD_TESTING)
     NAME momentum_image_pixel_cow
     COMMAND momentum_image_pixel_cow_test
   )
+
+  add_executable(momentum_bitmap_history_test
+    tests/bitmap_history_test.cpp
+    src/plugin/scripting/runtime/frame_cache.cpp
+  )
+  target_compile_features(momentum_bitmap_history_test PRIVATE cxx_std_17)
+  target_include_directories(momentum_bitmap_history_test PRIVATE
+    $<TARGET_PROPERTY:momentum_image_pixel_cow_test,INCLUDE_DIRECTORIES>
+  )
+  target_compile_definitions(momentum_bitmap_history_test PRIVATE DYNAMIC_LINK=1)
+  add_test(NAME momentum_bitmap_history COMMAND momentum_bitmap_history_test)
+
+  # Use the plugin sources so Xcode and Visual Studio disambiguate the several
+  # image.cpp, geometry.cpp and renderer.cpp units in their own object layouts.
+  get_target_property(momentum_runtime_test_sources ${MOMENTUM_PLUGIN_NAME} SOURCES)
+  list(FILTER momentum_runtime_test_sources INCLUDE REGEX "\\.(cpp|mm)$")
+  add_executable(momentum_bitmap_runtime_frames_test
+    tests/bitmap_runtime_frames_test.cpp
+    ${momentum_runtime_test_sources}
+  )
+  target_compile_features(momentum_bitmap_runtime_frames_test PRIVATE cxx_std_17)
+  target_include_directories(momentum_bitmap_runtime_frames_test PRIVATE
+    $<TARGET_PROPERTY:${MOMENTUM_PLUGIN_NAME},INCLUDE_DIRECTORIES>
+  )
+  target_compile_definitions(momentum_bitmap_runtime_frames_test PRIVATE
+    $<TARGET_PROPERTY:${MOMENTUM_PLUGIN_NAME},COMPILE_DEFINITIONS>
+  )
+  target_link_libraries(momentum_bitmap_runtime_frames_test PRIVATE
+    $<TARGET_PROPERTY:${MOMENTUM_PLUGIN_NAME},LINK_LIBRARIES>
+  )
+  if(APPLE)
+    target_sources(momentum_bitmap_runtime_frames_test PRIVATE tests/bitmap_metal_pixels.mm)
+    set_source_files_properties(tests/bitmap_metal_pixels.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  endif()
+  add_test(NAME momentum_bitmap_runtime_frames COMMAND momentum_bitmap_runtime_frames_test)
+  add_test(NAME momentum_project_sequence_save COMMAND momentum_bitmap_runtime_frames_test --sequence-save)
 
   add_executable(momentum_cuda_context_scope_test
     tests/cuda_context_scope_test.cpp

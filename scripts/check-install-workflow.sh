@@ -68,6 +68,8 @@ printf '%s\n' \
   > "${FAKE_DEFAULTS}"
 chmod +x "${FAKE_DEFAULTS}"
 
+cp "${FAKE_DEFAULTS}" "$(dirname "${FULL_PLUGIN_DIR}")/MomentumAnalysis"
+
 MOMENTUM_APP_SUPPORT_USER_DIR="${FULL_APP_SUPPORT_DIR}" \
 MOMENTUM_SUPPORT_DIR="${FULL_MOMENTUM_SUPPORT_DIR}" \
 MOMENTUM_EXTENSION_SOURCE="${FULL_SOURCE_DIR}" \
@@ -78,6 +80,8 @@ MOMENTUM_CEP_DEBUG_VERSIONS="11 12" \
 sh "${ROOT_DIR}/scripts/install.sh"
 
 test -f "${FULL_USER_TARGET_DIR}/index.html"
+cmp "$(dirname "${FULL_PLUGIN_DIR}")/MomentumAnalysis" "${FULL_USER_TARGET_DIR}/bin/MomentumAnalysis"
+cmp "${FULL_PLUGIN_DIR}/Contents/MacOS/Momentum" "${FULL_APP_SUPPORT_DIR}/Common/Plug-ins/7.0/MediaCore/Momentum/Momentum.plugin/Contents/MacOS/Momentum"
 test -f "${FULL_USER_TARGET_DIR}/user/examples/example.js"
 test -f "${FULL_APP_SUPPORT_DIR}/Common/Plug-ins/7.0/MediaCore/Momentum/Momentum.plugin/Contents/MacOS/Momentum"
 test -d "${FULL_APP_SUPPORT_DIR}/Common/Plug-ins/7.0/MediaCore/Momentum/runtime"
@@ -95,5 +99,20 @@ test -d "${FULL_USER_TARGET_DIR}/user"
 test ! -e "${FULL_USER_TARGET_DIR}/index.html"
 test ! -e "${FULL_APP_SUPPORT_DIR}/Common/Plug-ins/7.0/MediaCore/Momentum"
 test ! -e "${FULL_MOMENTUM_SUPPORT_DIR}/uninstall"
+
+# A failed release attempt must preserve the previous files away from the upload path.
+PACKAGE_DIR="${TEST_ROOT}/package"
+mkdir -p "${PACKAGE_DIR}/momentumjs" "${PACKAGE_DIR}/windows"
+printf '%s\n' "previous release" > "${PACKAGE_DIR}/momentumjs.zip"
+printf '%s\n' "plugin fixture" > "${PACKAGE_DIR}/windows/Momentum.aex"
+if MOMENTUM_DIST_DIR="${PACKAGE_DIR}" MOMENTUM_WINDOWS_ARTIFACT_DIR="${PACKAGE_DIR}/windows" \
+    MOMENTUM_PLUGIN_SOURCE="${FULL_PLUGIN_DIR}" sh "${SCRIPT_DIR}/package-release.sh"; then
+  echo "Expected packaging to reject a missing Windows analysis helper." >&2
+  exit 1
+fi
+test ! -e "${PACKAGE_DIR}/momentumjs.zip"
+test ! -e "${PACKAGE_DIR}/momentumjs"
+test ! -e "${PACKAGE_DIR}/.packaging.lock"
+test "$(cat "${PACKAGE_DIR}"/previous-release.*/momentumjs.zip)" = "previous release"
 
 echo "Install workflow check passed."

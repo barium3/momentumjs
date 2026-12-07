@@ -1,6 +1,7 @@
 #include "rendering/bitmap/planning/geometry.h"
 
 #include "rendering/software/internal.h"
+#include "rendering/software/stroke_mesh.h"
 
 #include <algorithm>
 #include <cmath>
@@ -142,6 +143,12 @@ FlattenedPath FlattenPath(
 
   for (std::size_t index = 0; index < source.segments.size(); ++index) {
     const PathSegment& segment = source.segments[index];
+    if (segment.type != PATH_SEGMENT_CLOSE &&
+        !stroke_mesh::Finite(ResolveAndTransformPoint(output, transform, segment.point))) return {};
+    if ((segment.type == PATH_SEGMENT_CUBIC_TO || segment.type == PATH_SEGMENT_QUADRATIC_TO) &&
+        !stroke_mesh::Finite(ResolveAndTransformPoint(output, transform, segment.control1))) return {};
+    if (segment.type == PATH_SEGMENT_CUBIC_TO &&
+        !stroke_mesh::Finite(ResolveAndTransformPoint(output, transform, segment.control2))) return {};
     switch (segment.type) {
       case PATH_SEGMENT_MOVE_TO:
         current = ResolveAndTransformPoint(output, transform, segment.point);
@@ -227,7 +234,7 @@ void Normalize(FlattenedPath* subpath) {
     cleaned.push_back(subpath->vertices[index]);
   }
 
-  if (cleaned.size() >= 2 && SamePoint(cleaned.front(), cleaned.back())) {
+  if (subpath->closed && cleaned.size() >= 2 && SamePoint(cleaned.front(), cleaned.back())) {
     cleaned.pop_back();
   }
 
@@ -240,9 +247,11 @@ double SignedPolygonArea(const std::vector<std::pair<double, double>>& vertices)
   }
 
   double area = 0.0;
+  const auto origin = vertices.front();
   for (std::size_t index = 0; index < vertices.size(); ++index) {
     const std::size_t next = (index + 1) % vertices.size();
-    area += vertices[index].first * vertices[next].second - vertices[next].first * vertices[index].second;
+    area += (vertices[index].first-origin.first)*(vertices[next].second-origin.second)
+      - (vertices[next].first-origin.first)*(vertices[index].second-origin.second);
   }
   return area * 0.5;
 }
@@ -539,40 +548,20 @@ void AddPolylineStroke(
   const PF_Pixel& color,
   BitmapDrawPlan* plan
 ) {
-  if (!plan || vertices.empty() || halfWidth <= 1e-9) {
-    return;
-  }
-  if (vertices.size() == 1) {
-    AddPointStroke(vertices.front(), halfWidth, strokeCap, color, plan);
-    AppendPointStrokeBoundary(vertices.front(), halfWidth, strokeCap, plan);
-    return;
-  }
+  AddPathStroke({FlattenedPath{vertices,closed,false}},halfWidth,strokeCap,strokeJoin,color,plan);
+}
 
-  if (closed) {
-    const ClosedStrokeRing ring = BuildClosedStrokeRing(vertices, halfWidth, strokeJoin);
-    std::vector<std::array<std::pair<double, double>, 3>> triangles;
-    const std::vector<std::vector<std::pair<double, double>>> holes = {ring.inner};
-    if (TriangulatePolygonWithHoles(ring.outer, holes, &triangles)) {
-      for (std::size_t index = 0; index < triangles.size(); ++index) {
-        AddTriangle(triangles[index][0], triangles[index][1], triangles[index][2], color, plan);
-      }
-    }
-    AddBoundary(ring.outer, plan);
-    AddBoundary(ring.inner, plan);
-    return;
+void AddPathStroke(const std::vector<FlattenedPath>& paths,double halfWidth,
+  int strokeCap,int strokeJoin,const PF_Pixel& color,BitmapDrawPlan* plan,const Transform2D& transform) {
+  if (!plan) return;
+  stroke_mesh::Pieces pieces;
+  for (const auto& path:paths)
+    stroke_mesh::AppendTransformed(path.vertices,path.closed,halfWidth,strokeCap,strokeJoin,transform,&pieces);
+  for (const auto& piece:pieces) {
+    for (std::size_t i=1;i+1<piece.vertices.size();++i)
+      AddTriangle(piece.vertices[0],piece.vertices[i],piece.vertices[i+1],color,plan);
   }
-
-  std::vector<std::pair<double, double>> outline =
-    BuildOpenStrokeOutline(vertices, halfWidth, strokeCap, strokeJoin);
-  NormalizePolygonVertices(&outline);
-  EnsurePolygonOrientation(&outline, true);
-  std::vector<std::array<std::pair<double, double>, 3>> triangles;
-  if (Triangulate(outline, &triangles)) {
-    for (std::size_t index = 0; index < triangles.size(); ++index) {
-      AddTriangle(triangles[index][0], triangles[index][1], triangles[index][2], color, plan);
-    }
-  }
-  AddBoundary(outline, plan);
+  stroke_mesh::Boundary(pieces,[&](Point a,Point b){AppendBoundaryEdge(a,b,plan);});
 }
 
 bool PointOnSegment(
@@ -632,6 +621,25 @@ bool SegmentsIntersect(
     return true;
   }
   return false;
+}
+
+bool IsSimplePolygon(const std::vector<Point>& input) {
+  std::size_t count=input.size();
+  if(count>1 && SamePoint(input.front(),input.back())) --count;
+  if(count<3) return false;
+  for(std::size_t i=0;i<count;++i) {
+    if(!stroke_mesh::Finite(input[i])) return false;
+    for(std::size_t j=i+1;j<count;++j) {
+      if(j==i+1 || (i==0 && j==count-1)) continue;
+      const Point a=input[i],b=input[(i+1)%count],c=input[j],d=input[(j+1)%count];
+      if(std::max(a.first,b.first)<std::min(c.first,d.first) ||
+         std::max(c.first,d.first)<std::min(a.first,b.first) ||
+         std::max(a.second,b.second)<std::min(c.second,d.second) ||
+         std::max(c.second,d.second)<std::min(a.second,b.second)) continue;
+      if(SegmentsIntersect(a,b,c,d)) return false;
+    }
+  }
+  return true;
 }
 
 bool PointInPolygonEvenOdd(

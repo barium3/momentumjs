@@ -23,6 +23,7 @@ function __momentumResolve(relativePath) {
 $.evalFile(__momentumResolve("polyfills/json.jsx"));
 $.evalFile(__momentumResolve("plugin/payloadBuffer.jsx"));
 $.evalFile(__momentumResolve("plugin/runtimeFiles.jsx"));
+$.evalFile(__momentumResolve("plugin/getterSources.jsx"));
 $.evalFile(__momentumResolve("plugin/bitmapApply.jsx"));
 $.evalFile(__momentumResolve("plugin/codeSnapshot.jsx"));
 $.evalFile(__momentumResolve("plugin/projectFiles.jsx"));

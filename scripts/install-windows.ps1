@@ -40,33 +40,6 @@ function Test-Administrator {
   )
 }
 
-function Invoke-ElevatedInstaller {
-  $scriptArgument = '"' + $PSCommandPath + '"'
-  $arguments = @(
-    '-NoProfile',
-    '-ExecutionPolicy', 'Bypass',
-    '-File', $scriptArgument,
-    '-Elevated'
-  )
-  $process = Start-Process `
-    -FilePath 'powershell.exe' `
-    -Verb RunAs `
-    -ArgumentList $arguments `
-    -Wait `
-    -PassThru
-  exit $process.ExitCode
-}
-
-if (!(Test-Administrator)) {
-  if ($AutoElevate -and !$Elevated) {
-    Invoke-ElevatedInstaller
-  }
-  throw (
-    'Momentum installs its native effect under Program Files. ' +
-    'Run this script from an elevated PowerShell session or use install.cmd.'
-  )
-}
-
 $rootDirectory = Split-Path -Parent $PSScriptRoot
 $releaseExtensionDirectory = Join-Path $rootDirectory 'extension'
 if (Test-Path (Join-Path $releaseExtensionDirectory 'CSXS\manifest.xml')) {
@@ -87,11 +60,15 @@ if ([string]::IsNullOrWhiteSpace($ArtifactDirectory)) {
 }
 
 $pluginSource = Join-Path $ArtifactDirectory 'Momentum.aex'
+$analysisSource = Join-Path $ArtifactDirectory 'MomentumAnalysis.exe'
 if (Get-Process AfterFX -ErrorAction SilentlyContinue) {
   throw 'After Effects is running. Close it before installing Momentum.'
 }
 if (!(Test-Path $pluginSource)) {
   throw "Missing plugin artifact: $pluginSource"
+}
+if (!(Test-Path -LiteralPath $analysisSource -PathType Leaf)) {
+  throw "Missing Windows analysis helper: $analysisSource"
 }
 if (!(Test-Path (Join-Path $extensionDirectory 'CSXS\manifest.xml'))) {
   throw "Missing CEP extension payload: $extensionDirectory"
@@ -112,35 +89,50 @@ function Copy-DirectoryContents {
   }
 }
 
-New-Item -ItemType Directory -Force -Path $PluginDirectory | Out-Null
-New-Item -ItemType Directory -Force -Path $RuntimeDirectory | Out-Null
-Copy-Item -Force $pluginSource (Join-Path $PluginDirectory 'Momentum.aex')
-
 $installedPlugin = Join-Path $PluginDirectory 'Momentum.aex'
-$sourceHash = (Get-FileHash -Algorithm SHA256 $pluginSource).Hash
-$installedHash = (Get-FileHash -Algorithm SHA256 $installedPlugin).Hash
-if ($sourceHash -ne $installedHash) {
-  throw "Installed plug-in verification failed: $installedPlugin"
+if (Test-Administrator) {
+  New-Item -ItemType Directory -Force -Path $PluginDirectory | Out-Null
+  Copy-Item -Force $pluginSource (Join-Path $PluginDirectory 'Momentum.aex')
+
+  $sourceHash = (Get-FileHash -Algorithm SHA256 $pluginSource).Hash
+  $installedHash = (Get-FileHash -Algorithm SHA256 $installedPlugin).Hash
+  if ($sourceHash -ne $installedHash) {
+    throw "Installed plug-in verification failed: $installedPlugin"
+  }
+
+  $artifactDlls = @(Get-ChildItem $ArtifactDirectory -File -Filter '*.dll')
+  $artifactDllNames = @($artifactDlls | ForEach-Object { $_.Name })
+  $artifactDlls | ForEach-Object {
+    Copy-Item -Force $_.FullName (Join-Path $PluginDirectory $_.Name)
+  }
+  Get-ChildItem $PluginDirectory -File -Filter '*.dll' | Where-Object {
+    $artifactDllNames -notcontains $_.Name
+  } | ForEach-Object {
+    Write-Host "Removing stale plugin dependency: $($_.Name)"
+    Remove-Item -Force $_.FullName
+  }
+
+  $obsoletePluginRuntime = Join-Path $PluginDirectory 'runtime'
+  if (Test-Path $obsoletePluginRuntime) {
+    Remove-Item -Recurse -Force $obsoletePluginRuntime
+    Write-Host "Removed obsolete plugin runtime: $obsoletePluginRuntime"
+  }
+  if ($Elevated) { return }
+} elseif ($AutoElevate -and !$Elevated) {
+  # Only the MediaCore files belong to the machine. The parent process keeps
+  # its own profile and HKCU even when UAC prompts for another account.
+  $artifactPath = (Resolve-Path -LiteralPath $ArtifactDirectory).ProviderPath
+  $pluginPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PluginDirectory)
+  $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'),
+    '-Elevated', '-ArtifactDirectory', ('"' + ($artifactPath -replace '(\\+)$', '$1$1') + '"'),
+    '-PluginDirectory', ('"' + ($pluginPath -replace '(\\+)$', '$1$1') + '"'))
+  $process = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $arguments -Wait -PassThru
+  if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+} else {
+  throw 'Use install.cmd or run the installation from an elevated PowerShell session.'
 }
 
-$artifactDlls = @(Get-ChildItem $ArtifactDirectory -File -Filter '*.dll')
-$artifactDllNames = @($artifactDlls | ForEach-Object { $_.Name })
-$artifactDlls | ForEach-Object {
-  Copy-Item -Force $_.FullName (Join-Path $PluginDirectory $_.Name)
-}
-Get-ChildItem $PluginDirectory -File -Filter '*.dll' | Where-Object {
-  $artifactDllNames -notcontains $_.Name
-} | ForEach-Object {
-  Write-Host "Removing stale plugin dependency: $($_.Name)"
-  Remove-Item -Force $_.FullName
-}
-
-$obsoletePluginRuntime = Join-Path $PluginDirectory 'runtime'
-if (Test-Path $obsoletePluginRuntime) {
-  Remove-Item -Recurse -Force $obsoletePluginRuntime
-  Write-Host "Removed obsolete plugin runtime: $obsoletePluginRuntime"
-}
-
+New-Item -ItemType Directory -Force -Path $RuntimeDirectory | Out-Null
 New-Item -ItemType Directory -Force -Path $CepDirectory | Out-Null
 foreach ($directoryName in @('bundle', 'CSXS', 'footage', 'js', 'jsx')) {
   $destination = Join-Path $CepDirectory $directoryName
@@ -157,6 +149,19 @@ foreach ($fileName in @('index.html', 'styles.css')) {
     throw "Missing extension file: $source"
   }
   Copy-Item -Force $source (Join-Path $CepDirectory $fileName)
+}
+
+$analysisDirectory = Join-Path $CepDirectory 'bin'
+New-Item -ItemType Directory -Force -Path $analysisDirectory | Out-Null
+$analysisDestination = Join-Path $analysisDirectory 'MomentumAnalysis.exe'
+Copy-Item -LiteralPath $analysisSource -Destination $analysisDestination -Force
+$webViewLoader = Join-Path $ArtifactDirectory 'WebView2Loader.dll'
+if (Test-Path -LiteralPath $webViewLoader -PathType Leaf) {
+  Copy-Item -LiteralPath $webViewLoader -Destination $analysisDirectory -Force
+}
+if ((Get-FileHash -Algorithm SHA256 $analysisSource).Hash -ne
+    (Get-FileHash -Algorithm SHA256 $analysisDestination).Hash) {
+  throw "Installed analysis helper verification failed: $analysisDestination"
 }
 
 New-Item -ItemType Directory -Force -Path $UninstallerDirectory | Out-Null

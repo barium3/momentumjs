@@ -542,6 +542,7 @@ class P5Runtime {
     staticAnalysis,
     executionOptions,
   ) {
+    await this.init();
     const runtimeOptions = executionOptions || {};
     const fullDefs = [];
     if (preloadFullCode && preloadFullCode.trim()) {

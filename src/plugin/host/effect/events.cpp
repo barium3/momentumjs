@@ -1,4 +1,5 @@
 #include "host/effect/events.h"
+#include "host/effect/getter_ui.h"
 
 #include "common/math_constants.h"
 #include "controllers/schema.h"
@@ -8,9 +9,11 @@
 
 #include "AE_EffectUI.h"
 #include "AE_EffectSuites.h"
+#include <JavaScriptCore/JavaScript.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 
@@ -198,13 +201,6 @@ DRAWBOT_RectF32 ComputeCodeControlButtonRect(PF_EventExtra* event) {
   return rect;
 }
 
-bool HitTestCodeControl(
-  PF_EventExtra* event,
-  const PF_Point& mousePoint
-) {
-  return PointInRect(ComputeCodeControlButtonRect(event), mousePoint);
-}
-
 PF_Err DrawCodeControlUi(
   PF_InData* input,
   PF_EventExtra* event
@@ -212,7 +208,91 @@ PF_Err DrawCodeControlUi(
   if (!input || !IsCodeControlEvent(event)) {
     return PF_Err_NONE;
   }
+  return DrawEffectButton(input, event, ComputeCodeControlButtonRect(event), "Edit Code...");
+}
 
+enum ButtonAppearance : A_intptr_t { ButtonRest, ButtonHover, ButtonPressed };
+
+// AE owns this state for the lifetime of each Effect Controls context.
+// The two remaining pointer-sized slots hold the last highlighted rectangle.
+void SetButtonAppearance(PF_InData* input, PF_EventExtra* event, A_intptr_t owner,
+                         ButtonAppearance appearance, const PF_Rect& bounds) {
+  auto& state = (*event->contextH)->plugin_state;
+  if (state[0] == owner && state[1] == appearance) return;
+  PF_Rect previous{};
+  static_assert(sizeof(previous) <= sizeof(state[2]) * 2, "Effect Controls requires a 64-bit host");
+  std::memcpy(&previous, &state[2], sizeof(previous));
+  AEFX_SuiteScoper<PFAppSuite6, true> app(input, kPFAppSuite, kPFAppSuiteVersion6, nullptr);
+  if (app.get()) {
+    if (state[0]) app->PF_InvalidateRect(event->contextH, &previous);
+    if (owner) app->PF_InvalidateRect(event->contextH, &bounds);
+    event->evt_out_flags |= PF_EO_UPDATE_NOW;
+  }
+  state[0] = owner;
+  state[1] = appearance;
+  std::memcpy(&state[2], &bounds, sizeof(bounds));
+}
+
+void CheckButtonPointer(PF_InData* input, PF_EventExtra* event) {
+  auto& state = (*event->contextH)->plugin_state;
+  if (!state[0]) return;
+  PF_Rect bounds{};
+  std::memcpy(&bounds, &state[2], sizeof(bounds));
+  if (event->e_type == PF_Event_IDLE && state[1] == ButtonHover) {
+    // AE sends ADJUST_CURSOR on entry to an effect control. Detect departure
+    // even when the next control belongs to AE or another effect.
+    PF_Point point{};
+    AEFX_SuiteScoper<PFAppSuite6, true> app(input, kPFAppSuite, kPFAppSuiteVersion6, nullptr);
+    if (app.get() && !app->PF_GetMouse(&point) &&
+        (point.h < bounds.left || point.h >= bounds.right ||
+         point.v < bounds.top || point.v >= bounds.bottom))
+      SetButtonAppearance(input, event, 0, ButtonRest, {});
+  } else if (event->e_type == PF_Event_DEACTIVATE || event->e_type == PF_Event_MOUSE_EXITED) {
+    SetButtonAppearance(input, event, 0, ButtonRest, {});
+  }
+}
+
+}  // namespace
+
+bool TrackEffectButton(PF_InData* input, PF_EventExtra* event, const DRAWBOT_RectF32& button) {
+  const A_intptr_t owner = event->effect_win.index + 1;
+  const PF_Rect bounds = {static_cast<A_long>(button.left), static_cast<A_long>(button.top),
+                          static_cast<A_long>(button.left + button.width),
+                          static_cast<A_long>(button.top + button.height)};
+  const auto type = event->e_type;
+  if (type != PF_Event_ADJUST_CURSOR && type != PF_Event_DO_CLICK && type != PF_Event_DRAG)
+    return false;
+  const auto& point = type == PF_Event_ADJUST_CURSOR ? event->u.adjust_cursor.screen_point :
+                                                       event->u.do_click.screen_point;
+  const bool inside = point.h >= bounds.left && point.h < bounds.right &&
+                      point.v >= bounds.top && point.v < bounds.bottom;
+  auto& click = event->u.do_click;
+  constexpr A_intptr_t gesture = 0x4d475052;
+  ButtonAppearance appearance = ButtonRest;
+  bool activate = false;
+  if (type == PF_Event_ADJUST_CURSOR) {
+    if (inside) {
+      event->u.adjust_cursor.set_cursor = PF_Cursor_FINGER_POINTER;
+      appearance = (*event->contextH)->plugin_state[1] == ButtonPressed &&
+                   (*event->contextH)->plugin_state[0] == owner ? ButtonPressed : ButtonHover;
+    }
+  } else if (type == PF_Event_DO_CLICK && inside) {
+    click.send_drag = TRUE;
+    click.continue_refcon[0] = gesture;
+    appearance = ButtonPressed;
+  } else if (type == PF_Event_DRAG && click.continue_refcon[0] == gesture) {
+    if (inside) appearance = click.last_time ? ButtonHover : ButtonPressed;
+    activate = inside && click.last_time;
+  } else {
+    return false;
+  }
+  if (inside || type == PF_Event_DRAG) event->evt_out_flags |= PF_EO_HANDLED_EVENT;
+  SetButtonAppearance(input, event, inside ? owner : 0, appearance, bounds);
+  return activate;
+}
+
+PF_Err DrawEffectButton(PF_InData* input, PF_EventExtra* event,
+                        const DRAWBOT_RectF32& button, const char* label) {
   AEFX_SuiteScoper<PF_EffectCustomUISuite2> customUi(
     input,
     kPFEffectCustomUISuite,
@@ -257,11 +337,12 @@ PF_Err DrawCodeControlUi(
     return PF_Err_NONE;
   }
 
-  const DRAWBOT_RectF32 button = ComputeCodeControlButtonRect(event);
-  const DRAWBOT_ColorRGBA border =
-    MakeCustomUiColor(0.34f, 0.34f, 0.34f, 1.0f);
-  const DRAWBOT_ColorRGBA fill =
-    MakeCustomUiColor(0.20f, 0.20f, 0.20f, 1.0f);
+  const auto& state = (*event->contextH)->plugin_state;
+  const auto appearance = state[0] == event->effect_win.index + 1 ? state[1] : ButtonRest;
+  const float edge = appearance == ButtonRest ? .34f : .52f;
+  const float face = appearance == ButtonPressed ? .14f : appearance == ButtonHover ? .29f : .20f;
+  const DRAWBOT_ColorRGBA border = MakeCustomUiColor(edge, edge, edge, 1);
+  const DRAWBOT_ColorRGBA fill = MakeCustomUiColor(face, face, face, 1);
   const DRAWBOT_ColorRGBA textColor =
     MakeCustomUiColor(0.88f, 0.88f, 0.88f, 1.0f);
   surface->PaintRect(surfaceRef, &border, &button);
@@ -287,7 +368,7 @@ PF_Err DrawCodeControlUi(
           PF_Err_NONE &&
         brush) {
       const std::vector<DRAWBOT_UTF16Char> text =
-        MakeDrawbotUtf16String("Edit Code...");
+        MakeDrawbotUtf16String(label);
       const DRAWBOT_PointF32 origin = {
         button.left + (button.width * 0.5f),
         button.top + (button.height * 0.69f)
@@ -299,8 +380,8 @@ PF_Err DrawCodeControlUi(
         text.data(),
         &origin,
         kDRAWBOT_TextAlignment_Center,
-        kDRAWBOT_TextTruncation_None,
-        0.0f
+        kDRAWBOT_TextTruncation_EndEllipsis,
+        std::max(0.0f, button.width - 8.0f)
       );
     }
   }
@@ -315,36 +396,7 @@ PF_Err DrawCodeControlUi(
   return PF_Err_NONE;
 }
 
-PF_Err ClickCodeControlUi(
-  PF_InData* input,
-  PF_ParamDef* parameters[],
-  PF_EventExtra* event
-) {
-  if (!input || !parameters || !IsCodeControlEvent(event)) {
-    return PF_Err_NONE;
-  }
-  const PF_Point point =
-    *reinterpret_cast<PF_Point*>(&event->u.do_click.screen_point);
-  if (!HitTestCodeControl(event, point)) {
-    return PF_Err_NONE;
-  }
-  event->evt_out_flags |= PF_EO_HANDLED_EVENT;
-  return OpenCodeEditorWindow(input, parameters);
-}
-
-PF_Err AdjustCodeControlCursor(PF_EventExtra* event) {
-  if (!IsCodeControlEvent(event)) {
-    return PF_Err_NONE;
-  }
-  const PF_Point point =
-    *reinterpret_cast<PF_Point*>(&event->u.adjust_cursor.screen_point);
-  if (!HitTestCodeControl(event, point)) {
-    return PF_Err_NONE;
-  }
-  event->u.adjust_cursor.set_cursor = PF_Cursor_FINGER_POINTER;
-  event->evt_out_flags |= PF_EO_HANDLED_EVENT;
-  return PF_Err_NONE;
-}
+namespace {
 
 std::string FormatAngleTurns(int turns) {
   return std::to_string(turns);
@@ -593,19 +645,14 @@ AngleUiDragTarget ResolveAngleHitTarget(
 std::vector<DRAWBOT_UTF16Char> MakeDrawbotUtf16String(
   const std::string& text
 ) {
-  std::vector<DRAWBOT_UTF16Char> utf16;
-  utf16.reserve(text.size() + 1);
-  for (std::size_t index = 0; index < text.size(); ++index) {
-    const unsigned char byte = static_cast<unsigned char>(text[index]);
-    if (byte == 0xC2 && index + 1 < text.size() &&
-        static_cast<unsigned char>(text[index + 1]) == 0xB0) {
-      utf16.push_back(static_cast<DRAWBOT_UTF16Char>(0x00B0));
-      index += 1;
-    } else {
-      utf16.push_back(static_cast<DRAWBOT_UTF16Char>(byte));
-    }
+  JSStringRef source = JSStringCreateWithUTF8CString(text.c_str());
+  const std::size_t length = JSStringGetLength(source);
+  const JSChar* characters = JSStringGetCharactersPtr(source);
+  std::vector<DRAWBOT_UTF16Char> utf16(length + 1, 0);
+  for (std::size_t index = 0; index < length; ++index) {
+    utf16[index] = static_cast<DRAWBOT_UTF16Char>(characters[index]);
   }
-  utf16.push_back(0);
+  JSStringRelease(source);
   return utf16;
 }
 
@@ -1455,16 +1502,27 @@ PF_Err HandleCustomEffectUIEvent(
     return PF_Err_NONE;
   }
 
+  if (extra->e_type == PF_Event_NEW_CONTEXT) {
+    auto& state = (*extra->contextH)->plugin_state;
+    std::fill_n(state, 4, 0);
+    return PF_Err_NONE;
+  }
+  if (extra->e_type == PF_Event_IDLE || extra->e_type == PF_Event_MOUSE_EXITED ||
+      extra->e_type == PF_Event_DEACTIVATE) {
+    CheckButtonPointer(in_data, extra);
+    return PF_Err_NONE;
+  }
+  if (IsCodeControlEvent(extra)) {
+    if (extra->e_type == PF_Event_DRAW) return DrawCodeControlUi(in_data, extra);
+    if (TrackEffectButton(in_data, extra, ComputeCodeControlButtonRect(extra)))
+      return OpenCodeEditorWindow(in_data, params);
+    return PF_Err_NONE;
+  }
+  if (IsGetterParamIndex(extra->effect_win.index)) {
+    return HandleGetterUIEvent(in_data, out_data, params, extra);
+  }
   switch (extra->e_type) {
     case PF_Event_DO_CLICK: {
-      const PF_Err codeErr =
-        ClickCodeControlUi(in_data, params, extra);
-      if (codeErr != PF_Err_NONE) {
-        return codeErr;
-      }
-      if (extra->evt_out_flags & PF_EO_HANDLED_EVENT) {
-        return PF_Err_NONE;
-      }
       const PF_Err colorErr =
         ClickColorControllerUi(in_data, out_data, params, extra);
       if (colorErr != PF_Err_NONE) {
@@ -1488,14 +1546,6 @@ PF_Err HandleCustomEffectUIEvent(
         extra
       );
     case PF_Event_DRAW: {
-      const PF_Err codeErr =
-        DrawCodeControlUi(in_data, extra);
-      if (codeErr != PF_Err_NONE) {
-        return codeErr;
-      }
-      if (extra->evt_out_flags & PF_EO_HANDLED_EVENT) {
-        return PF_Err_NONE;
-      }
       const PF_Err restartErr = DrawRestartControlUi(extra);
       if (restartErr != PF_Err_NONE) {
         return restartErr;
@@ -1518,13 +1568,6 @@ PF_Err HandleCustomEffectUIEvent(
       );
     }
     case PF_Event_ADJUST_CURSOR: {
-      const PF_Err codeErr = AdjustCodeControlCursor(extra);
-      if (codeErr != PF_Err_NONE) {
-        return codeErr;
-      }
-      if (extra->evt_out_flags & PF_EO_HANDLED_EVENT) {
-        return PF_Err_NONE;
-      }
       return AdjustAngleControllerCursor(
         in_data,
         params,

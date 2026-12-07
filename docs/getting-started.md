@@ -240,7 +240,11 @@ Typical examples:
 - `user/config/settings.json`
 - `user/fonts/SourceHanSansSC-Regular.otf`
 
-When you reference files in code, use paths relative to `user/`.
+Relative paths start at `user/`. An existing absolute path can also point to an
+external file. During Vector analysis, the helper reads the external images,
+JSON files, and tables named by the sketch. It accepts literal paths and paths
+built from string constants. File size is limited by the available memory and
+analysis time.
 
 Example:
 

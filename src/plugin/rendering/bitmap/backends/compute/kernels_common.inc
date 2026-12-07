@@ -326,6 +326,25 @@ MOMENTUM_INLINE float momentum_edge_coverage(
   }
   return momentum_clamp(0.5f - signedDistance, 0.0f, 1.0f);
 }
+// The same eight subpixel locations as the software renderer. Sample union
+// membership near boundaries: distance alone overcovers thin paths and darkens
+// internal crossings of non-zero fills.
+MOMENTUM_INLINE MomentumFloat2 momentum_coverage_sample(MomentumFloat2 p, MomentumInt i) {
+  const float sx[8] = {0.0625f,0.5625f,0.3125f,0.8125f,0.1875f,0.6875f,0.4375f,0.9375f};
+  const float sy[8] = {0.1875f,0.0625f,0.4375f,0.3125f,0.6875f,0.5625f,0.9375f,0.8125f};
+  return momentum_float2(p.x+sx[i]-0.5f,p.y+sy[i]-0.5f);
+}
+MOMENTUM_INLINE float momentum_path_coverage(
+  MomentumFloat2 p, MOMENTUM_GLOBAL const MomentumFloat2* vertices,
+  MOMENTUM_GLOBAL const MomentumContour* contours, MomentumUInt start, MomentumUInt count,
+  float distance, MomentumInt inside
+) {
+  if(distance>0.75f) return inside?1.0f:0.0f;
+  float coverage=0.0f;
+  for(MomentumInt i=0;i<8;++i)
+    coverage += momentum_winding(momentum_coverage_sample(p,i),vertices,contours,start,count)!=0?0.125f:0.0f;
+  return coverage;
+}
 MOMENTUM_INLINE MomentumFloat4 momentum_read_clamped(
   MOMENTUM_GLOBAL const MomentumFloat4* pixels,
   MomentumInt x,
@@ -406,7 +425,7 @@ MOMENTUM_INLINE float momentum_analytic_clip(
   MomentumEdgeInfo edge = momentum_nearest_path_edge(
     point, vertices, contours, contourStart, contourCount
   );
-  return momentum_edge_coverage(inside ? -edge.distance : edge.distance, edge.a, edge.b);
+  return momentum_path_coverage(point, vertices, contours, contourStart, contourCount, edge.distance, inside);
 }
 MOMENTUM_INLINE void momentum_source_over(
   MOMENTUM_GLOBAL MomentumFloat4* destination,
@@ -486,9 +505,12 @@ MOMENTUM_KERNEL(momentum_fill)(
     edge.a = momentum_float2(0.0f, 0.0f);
     edge.b = momentum_float2(0.0f, 0.0f);
   }
-  float coverage = momentum_edge_coverage(
-    inside ? -edge.distance : edge.distance, edge.a, edge.b
-  );
+  float coverage = inside ? 1.0f : 0.0f;
+  if(edge.distance<=0.75f) {
+    coverage=0.0f;
+    for(MomentumInt i=0;i<8;++i)
+      coverage += momentum_in_any_triangle(momentum_coverage_sample(point,i),triangles,params.triangleCount)?0.125f:0.0f;
+  }
   if (coverage <= 1.0e-6f) {
     return;
   }
@@ -549,9 +571,8 @@ MOMENTUM_KERNEL(momentum_path_fill)(
   MomentumEdgeInfo edge = momentum_nearest_path_edge(
     point, vertices, contours, params.contourStart, params.contourCount
   );
-  float coverage = momentum_edge_coverage(
-    inside ? -edge.distance : edge.distance, edge.a, edge.b
-  );
+  float coverage = momentum_path_coverage(point,vertices,contours,
+    params.contourStart,params.contourCount,edge.distance,inside);
   if (coverage <= 1.0e-6f) {
     return;
   }

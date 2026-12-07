@@ -566,6 +566,12 @@ function _momentumReadCodeEditSources(session) {
     if (source === null) {
       return null;
     }
+    // Older snapshots carry only their executable text. Keep that text intact.
+    var bundleText = _momentumReadFrozenCodeEditFile(session, entry.bundlePath);
+    if (bundleText !== null) {
+      var sourceBundle = JSON.parse(bundleText);
+      if (typeof sourceBundle.editorSource === "string") source = sourceBundle.editorSource;
+    }
     seenHashes[sourceHash] = true;
     sources.push({
       sourceHash: sourceHash,

@@ -1,4 +1,5 @@
 #include "host/effect/sequence.h"
+#include "controllers/getter_binding.h"
 
 #include "host/code/timeline.h"
 #include "host/effect/render.h"
@@ -81,7 +82,15 @@ PF_Err SequenceResetup(PF_InData* input, PF_OutData* output) {
 }
 
 PF_Err SequenceFlatten(PF_InData* input, PF_OutData* output) {
-  return CopyFlattenedSequenceData(input, output);
+  const auto err = CopyFlattenedSequenceData(input, output);
+  if (!err && input->sequence_data) {
+    // The legacy selector replaces the effect's owned handle. The modern
+    // GET_FLATTENED selector below only gives AE an independent copy.
+    PF_InData* in_data = input;
+    PF_DISPOSE_HANDLE(input->sequence_data);
+    input->sequence_data = nullptr;
+  }
+  return err;
 }
 
 PF_Err GetFlattenedSequenceData(PF_InData* input, PF_OutData* output) {
@@ -89,6 +98,9 @@ PF_Err GetFlattenedSequenceData(PF_InData* input, PF_OutData* output) {
 }
 
 PF_Err SequenceSetdown(PF_InData* in_data, PF_OutData* output) {
+  // Setdown also occurs on render workers. Defer all project inspection and
+  // mutations to AE's UI idle hook, where every surviving effect can be read.
+  RequestUnusedGetterRelayCleanup();
   // PF_DISPOSE_HANDLE is an AE SDK macro that requires this exact local name.
   const auto runtimeKey = ResolveEffectRuntimeKey(in_data);
   const auto liveEffectSessionId = ResolveLiveEffectSessionId(in_data);

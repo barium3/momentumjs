@@ -7,6 +7,8 @@ window.compilerControllerCollectionPass = (function () {
     createCheckbox: true,
     createSelect: true,
     createPoint: true,
+    getPixels: true,
+    getProperty: true,
   };
   var SELECT_METHODS = {
     option: true,
@@ -220,7 +222,12 @@ window.compilerControllerCollectionPass = (function () {
   function staticConfig(entry) {
     var args = entry.argNodes;
     var config = null;
-    if (entry.factory === "createSlider") {
+    if (["getPixels", "getProperty"].indexOf(entry.factory) >= 0) {
+      config = { type: entry.factory === "getPixels" ? "pixelGetter" : "propertyGetter" };
+      if (args.length) {
+        config.sourceArgs = args.map(literalValue);
+      }
+    } else if (entry.factory === "createSlider") {
       config = {
         type: "slider",
         min: numberArg(args, 0, 0),

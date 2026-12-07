@@ -41,16 +41,13 @@ function buildVectorExpression({
     `  setup: function () { ${setupBody} },`,
     `  draw: function () { ${drawBody} }`,
     "};",
-    generatorContext.getFrameCachePreludeLib(),
-    generatorContext.getPreloadRunLib(" or timeline rewind"),
-    generatorContext.getSetupLib("// Run setup on first execution or timeline rewind", false),
-    eventBody,
-    generatorContext.getDrawLoopLib(false, dependencies),
+    generatorContext.buildExecutionLogic(true, true, false, dependencies).join("\n")
+      .replace("var __drawsThisFrame", (eventBody ? "if (__frame === 1) {" + eventBody + "} " : "") + "var __drawsThisFrame"),
     "JSON.stringify(_ctx);",
   ].join("\n");
 }
 
-function evaluateVectorFrame(source, frame, previousState = "") {
+function evaluateVectorFrame(source, frame, previousState = "", comp = {}) {
   const fps = 30;
   const sandbox = {
     Math,
@@ -67,6 +64,7 @@ function evaluateVectorFrame(source, frame, previousState = "") {
     currentFrame: frame,
     fps,
     thisComp: {
+      ...comp,
       frameDuration: 1 / fps,
       width: 1920,
       height: 1080,
@@ -151,6 +149,32 @@ function evaluateVectorFrame(source, frame, previousState = "") {
   assert.deepEqual(resumed.observedFrames, [1, 2]);
 }
 
+// Evaluate complete production expressions out of order. Previous-frame AE
+// text is deliberately irrelevant, even if stale state is available.
+for (const name of ["registry", "shape", "color", "transformation", "math", "controller"]) {
+  loadInclude("bundle/includes/" + name + ".js", generatorContext);
+}
+const replay = generatorContext.buildExpression(
+  "const particle = { x: 0 }; let ctrl; let step;",
+  "function draw() { step(); _ellipse('__mcs_1', particle.x, random(), 8, 8); if (frameCount === 3) noLoop(); }",
+  "function setup() { ctrl = createSlider(0, 100, 1, 1); step = function() { particle.x += ctrl.value(); }; strokeWeight(7); }",
+  "", true, true, { ellipse: 1 },
+  { controllers: { createSlider: true }, colors: { strokeWeight: true }, math: { random: true }, environment: { frameCount: true, noLoop: true } },
+  null, {}, {}, {}, {}, []
+);
+const at = (frame, previous) => evaluateVectorFrame(replay, frame, previous, {
+  layer() { return { effect() { return () => ({ valueAtTime(t) { return 1 + Math.round(t * 30); } }); } }; }
+});
+const expected = at(2);
+assert.equal(expected.drawShapes.length, 1);
+assert.equal(expected.drawShapes[0].slotKey, "draw:__mcs_1:1");
+assert.equal(expected.drawShapes[0].strokeWeight, 7);
+assert.equal(expected.drawShapes[0].pos[0], 6, "slider values 1, 2 and 3 must be sampled at their historical frame times");
+for (const frame of [9, 0, 8, 1, 2]) {
+  const result = at(frame, JSON.stringify({ _lastComputedFrame: 6, _drawCount: 50 }));
+  assert.equal(result._drawCount, Math.min(frame + 1, 3));
+  if (frame >= 2) assert.deepEqual(result.drawShapes, expected.drawShapes);
+}
 const controllerSource = fs.readFileSync(
   path.join(repoRoot, "src/plugin/scripting/api/controller.cpp"),
   "utf8",

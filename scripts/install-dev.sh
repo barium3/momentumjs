@@ -10,5 +10,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
   exit 1
 fi
 
+. "${ROOT_DIR}/scripts/lib/common.sh"
+BUILD_DIR="$(dev_build_dir)"
 sh "${ROOT_DIR}/scripts/build-ae-plugin.sh"
-sh "${ROOT_DIR}/scripts/install.sh"
+MOMENTUM_PLUGIN_SOURCE="${BUILD_DIR}/Debug/Momentum.plugin" sh "${ROOT_DIR}/scripts/install.sh"

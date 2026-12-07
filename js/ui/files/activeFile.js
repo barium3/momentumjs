@@ -29,6 +29,7 @@ window.activeFile = (function () {
   let isApplyingEditorContent = false;
   let isLoadingEditorContent = false;
   let autoSaveFailed = false;
+  let readFailed = false;
   let currentSessionId = 0;
   let currentRevision = 0;
   let lastPersistedRevision = 0;
@@ -90,6 +91,7 @@ window.activeFile = (function () {
       autoSaveTimer = 0;
     }
     currentSessionId += 1;
+    readFailed = false;
     currentRevision = 0;
     lastPersistedRevision = 0;
     draftMaterializationPromise = null;
@@ -222,6 +224,7 @@ window.activeFile = (function () {
     }
     if (
       editorTrackingSuspended ||
+      (currentPath && !FileTypes.isEditableText(Entry.getExtension(currentPath))) ||
       isLoadingEditorContent ||
       !window.editorManager.editor ||
       currentRevision <= lastPersistedRevision
@@ -246,6 +249,7 @@ window.activeFile = (function () {
     }
     if (
       editorTrackingSuspended ||
+      (currentPath && !FileTypes.isEditableText(Entry.getExtension(currentPath))) ||
       isLoadingEditorContent ||
       !window.editorManager.editor ||
       currentRevision <= lastPersistedRevision
@@ -288,7 +292,7 @@ window.activeFile = (function () {
       ) {
         return;
       }
-      if (FileTypes.isImage(Entry.getExtension(currentName))) {
+      if (readFailed || !FileTypes.isEditableText(Entry.getExtension(currentPath || currentName))) {
         return;
       }
       currentRevision += 1;
@@ -341,6 +345,10 @@ window.activeFile = (function () {
   function handleEditorReady() {
     installAutoSaveListener();
     flushPendingEditorState();
+    if (currentPath) {
+      setEditorReadOnly(isLoadingEditorContent || readFailed ||
+        !FileTypes.isEditableText(Entry.getExtension(currentPath)));
+    }
   }
 
   function getDefaultContent(fileName) {
@@ -402,6 +410,7 @@ window.activeFile = (function () {
         applyEditorContent("// Unable to read file.", "javascript");
         isLoadingEditorContent = false;
         autoSaveFailed = true;
+        readFailed = true;
         setEditorReadOnly(true);
         syncFilenameLabel();
         console.error("Unable to read file:", error);
@@ -502,8 +511,15 @@ window.activeFile = (function () {
     syncRunAvailability(extension);
     if (FileTypes.isImage(extension)) {
       isLoadingEditorContent = false;
-      setEditorReadOnly(false);
+      setEditorReadOnly(true);
       showImagePreview(filePath);
+      syncFilenameLabel();
+      return Promise.resolve(true);
+    } else if (!FileTypes.isEditableText(extension)) {
+      isLoadingEditorContent = false;
+      setEditorReadOnly(true);
+      showCodeEditor();
+      applyEditorContent("Preview unavailable for this file type.", "plaintext");
       syncFilenameLabel();
       return Promise.resolve(true);
     } else {
@@ -536,6 +552,7 @@ window.activeFile = (function () {
     if (!pathAffected) {
       return false;
     }
+    const previousPath = currentPath;
     currentPath = Entry.isFolder(previousEntry)
       ? Entry.replacePathPrefix(currentPath, previousEntry.path, nextEntry.path)
       : nextEntry.path;
@@ -545,8 +562,12 @@ window.activeFile = (function () {
     }
     rememberLastOpened(currentPath);
     syncFilenameLabel();
-    if (FileTypes.isImage(currentPath)) {
-      showImagePreview(currentPath);
+    if (isLoadingEditorContent || !FileTypes.isEditableText(Entry.getExtension(previousPath)) ||
+        !FileTypes.isEditableText(Entry.getExtension(currentPath))) {
+      openPath(currentPath, ++openRequestGeneration, currentName);
+    } else {
+      const model = window.editorManager.editor && window.editorManager.editor.getModel();
+      if (model) monaco.editor.setModelLanguage(model, FileTypes.getLanguage(currentPath));
     }
     return true;
   }
@@ -583,7 +604,7 @@ window.activeFile = (function () {
     editorTrackingSuspended = false;
     flushPendingEditorState();
     if (!isLoadingEditorContent) {
-      setEditorReadOnly(autoSaveFailed);
+      setEditorReadOnly(readFailed || (currentPath && !FileTypes.isEditableText(Entry.getExtension(currentPath))));
     }
     syncFilenameLabel();
   }

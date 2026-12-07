@@ -5,6 +5,8 @@ window.momentumEditorAutocomplete = (function () {
     sourceType: "script",
     locations: true,
   };
+  const sourceCompletions = window.momentumEditorSourceCompletions
+    ? window.momentumEditorSourceCompletions.createService({ createSuggestion }) : null;
   const fontCompletions = window.momentumEditorFontCompletions.createService({
     createSuggestion,
   });
@@ -67,18 +69,24 @@ window.momentumEditorAutocomplete = (function () {
       return false;
     }
 
-    const line = model.getLineContent(range.endLineNumber || range.startLineNumber);
-    if (!line) {
-      return false;
-    }
-
-    let index = Math.max(0, range.endColumn - 1);
-    while (index < line.length) {
-      const ch = line.charAt(index);
-      if (!/\s/.test(ch)) {
+    // Existing calls can put the opening parenthesis on the next line or
+    // after a comment. Reuse it instead of inserting a second argument list.
+    const firstLine = range.endLineNumber || range.startLineNumber;
+    const lastLine = typeof model.getLineCount === "function" ? model.getLineCount() : firstLine;
+    let inComment = false;
+    for (let lineNumber = firstLine; lineNumber <= lastLine; lineNumber++) {
+      const line = model.getLineContent(lineNumber);
+      for (let index = lineNumber === firstLine ? range.endColumn - 1 : 0; index < line.length; index++) {
+        const ch = line[index], next = line[index + 1];
+        if (inComment) {
+          if (ch === "*" && next === "/") { inComment = false; index++; }
+          continue;
+        }
+        if (/\s/.test(ch)) continue;
+        if (ch === "/" && next === "/") break;
+        if (ch === "/" && next === "*") { inComment = true; index++; continue; }
         return ch === "(";
       }
-      index += 1;
     }
 
     return false;
@@ -455,7 +463,7 @@ window.momentumEditorAutocomplete = (function () {
         });
         if (insertText.indexOf("$") >= 0) {
           insertTextRules = getSnippetInsertTextRule();
-          if (name === "textFont") {
+          if (name === "textFont" || name === "getPixels" || name === "getProperty") {
             command = {
               id: "editor.action.triggerSuggest",
               title: "Trigger Suggest",
@@ -568,7 +576,10 @@ window.momentumEditorAutocomplete = (function () {
       }
 
       completionProviderDisposable =
-        monaco.languages.registerCompletionItemProvider("javascript", {
+        // Monaco 0.30.1 has no TypeScript setModeConfiguration API.
+        // Its feature registry supports exclusive selectors, so the built-in
+        // JS provider cannot race our async source/font suggestions.
+        monaco.languages.registerCompletionItemProvider({ language: "javascript", exclusive: true }, {
           triggerCharacters: [
             ".",
             "(",
@@ -578,19 +589,35 @@ window.momentumEditorAutocomplete = (function () {
             "\"",
             ..."_$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".split(""),
           ],
-          provideCompletionItems(model, position) {
+          provideCompletionItems(model, position, completionContext, token) {
+            const sourceContext = sourceCompletions && sourceCompletions.context(model, position);
+            if (sourceContext && sourceContext.name === "getProperty" &&
+                window.momentumPropertyTree && window.momentumPropertyTree.open(model))
+              return { suggestions: [] };
+            if (sourceContext && sourceContext.name !== "textFont") {
+              const version = model.getVersionId();
+              return sourceCompletions.suggestions(sourceContext).then(suggestions => ({
+                suggestions: (token && token.isCancellationRequested) || model.isDisposed() ||
+                  model.getVersionId() !== version ? [] : suggestions,
+              }));
+            }
             const textFontContext = fontCompletions.getTextFontFirstArgumentContext(
               model,
               position,
             );
             if (textFontContext) {
+              const fontVersion = model.getVersionId ? model.getVersionId() : null;
               const suppressCallParens = isReplacingExistingArgumentValue(
                 model,
                 position,
               );
               return fontCompletions.buildFontSuggestions(textFontContext).then(
                 (fontSuggestions) => {
-                  const bindingSuggestions =
+                  if ((token && token.isCancellationRequested) ||
+                      (model.isDisposed && model.isDisposed()) ||
+                      (fontVersion !== null && model.getVersionId() !== fontVersion))
+                    return { suggestions: [] };
+                  const bindingSuggestions = textFontContext.quoted ? [] :
                     bindingCompletions.buildUserBindingSuggestions(
                     model,
                     position,

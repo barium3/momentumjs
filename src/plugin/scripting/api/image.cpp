@@ -1,9 +1,10 @@
 #include "scripting/api/callbacks/image.h"
+#include "scripting/api/pixel_buffer.h"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
-#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -36,19 +37,6 @@ std::string NormalizeImageSource(const std::string& value) {
   std::string source = value;
   std::replace(source.begin(), source.end(), '\\', '/');
   return source;
-}
-
-std::string ResolveImagePath(const std::string& source) {
-  const std::filesystem::path sourcePath(source);
-  if (sourcePath.is_absolute()) {
-    return sourcePath.lexically_normal().string();
-  }
-
-  const std::string runtimeDirectory = runtime_internal::GetRuntimeDirectoryPath();
-  if (runtimeDirectory.empty()) {
-    return sourcePath.lexically_normal().string();
-  }
-  return (std::filesystem::path(runtimeDirectory) / sourcePath).lexically_normal().string();
 }
 
 JSValueRef MakeJsString(JSContextRef ctx, const std::string& value) {
@@ -284,7 +272,7 @@ void ReplaceSceneWithCanvasImage(const RuntimeImageAsset& asset) {
 
   SceneCommand command;
   command.type = "image";
-  command.imageId = asset.id;
+  command.imageId = CaptureSceneImage(g_activeRuntime->scene, asset, g_activeRuntime->nextImageId);
   command.x = {"pixels", 0.0};
   command.y = {"pixels", 0.0};
   command.width = {"pixels", static_cast<double>(asset.width)};
@@ -292,7 +280,6 @@ void ReplaceSceneWithCanvasImage(const RuntimeImageAsset& asset) {
   command.imageHasSourceRect = false;
   command.imageHasTint = false;
   command.blendMode = BLEND_MODE_BLEND;
-  g_activeRuntime->scene.imageAssets[asset.id] = asset;
   AppendSceneCommand(g_activeRuntime, command);
 }
 
@@ -367,9 +354,6 @@ RuntimeImageAsset* GetOrCreateSceneBackedCanvasImage() {
   ClearImagePixels(&asset);
   asset.sceneBacked = true;
   asset.sceneSource = std::make_shared<ScenePayload>(g_activeRuntime->scene);
-  if (asset.sceneSource) {
-    asset.sceneSource->imageAssets.erase(imageId);
-  }
 
   g_activeRuntime->imageAssets[imageId] = asset;
   g_activeRuntime->canvasImageSceneVersion = g_activeRuntime->sceneVersion;
@@ -423,9 +407,6 @@ void RefreshSceneBackedCanvasAssetFromScene(int imageId) {
   asset->loaded = true;
   asset->sceneBacked = true;
   asset->sceneSource = std::make_shared<ScenePayload>(g_activeRuntime->scene);
-  if (asset->sceneSource) {
-    asset->sceneSource->imageAssets.erase(imageId);
-  }
   ClearImagePixels(asset);
   asset->version += 1;
   g_activeRuntime->canvasImageSceneVersion = g_activeRuntime->sceneVersion;
@@ -445,9 +426,6 @@ RuntimeImageAsset* CreateSceneSnapshotAssetFromCurrentScene() {
   asset.loaded = true;
   asset.sceneBacked = true;
   asset.sceneSource = std::make_shared<ScenePayload>(g_activeRuntime->scene);
-  if (asset.sceneSource) {
-    asset.sceneSource->imageAssets.erase(imageId);
-  }
   ClearImagePixels(&asset);
   g_activeRuntime->imageAssets[imageId] = asset;
   return &g_activeRuntime->imageAssets[imageId];
@@ -559,6 +537,8 @@ std::vector<unsigned char> ReadPixelBytes(JSContextRef ctx, JSValueRef value) {
     return result;
   }
 
+  if (CopyRgbaByteBuffer(ctx, object, &result)) return result;
+
   JSStringRef lengthKey = JSStringCreateWithUTF8CString("length");
   JSValueRef lengthValue = JSObjectGetProperty(ctx, object, lengthKey, NULL);
   JSStringRelease(lengthKey);
@@ -630,21 +610,9 @@ void WritePixelsToAsset(RuntimeImageAsset* asset, const std::vector<unsigned cha
   asset->version += 1;
 }
 
-JSObjectRef MakePixelsArray(JSContextRef ctx, const RuntimeImageAsset& asset) {
-  JSObjectRef array = JSObjectMakeArray(ctx, 0, NULL, NULL);
-  if (!asset.loaded) {
-    return array;
-  }
-
-  const std::vector<PF_Pixel>& pixels = ReadImagePixels(asset);
-  for (std::size_t i = 0; i < pixels.size(); ++i) {
-    const unsigned baseIndex = static_cast<unsigned>(i * 4);
-    JSObjectSetPropertyAtIndex(ctx, array, baseIndex + 0, JSValueMakeNumber(ctx, pixels[i].red), NULL);
-    JSObjectSetPropertyAtIndex(ctx, array, baseIndex + 1, JSValueMakeNumber(ctx, pixels[i].green), NULL);
-    JSObjectSetPropertyAtIndex(ctx, array, baseIndex + 2, JSValueMakeNumber(ctx, pixels[i].blue), NULL);
-    JSObjectSetPropertyAtIndex(ctx, array, baseIndex + 3, JSValueMakeNumber(ctx, pixels[i].alpha), NULL);
-  }
-  return array;
+JSObjectRef MakePixelsArray(JSContextRef ctx, const RuntimeImageAsset& asset, JSValueRef* exception) {
+  if (!asset.loaded) return MakeRgbaPixelBuffer(ctx, {}, exception);
+  return MakeRgbaPixelBuffer(ctx, ReadImagePixels(asset), exception);
 }
 
 }  // namespace
@@ -790,7 +758,7 @@ JSValueRef JsImage(
 
   SceneCommand command;
   command.type = "image";
-  command.imageId = asset->id;
+  command.imageId = CaptureSceneImage(g_activeRuntime->scene, *asset, g_activeRuntime->nextImageId);
   command.x = {"pixels", x};
   command.y = {"pixels", y};
   command.width = {"pixels", width};
@@ -804,7 +772,6 @@ JSValueRef JsImage(
   command.imageTint = g_activeRuntime->currentImageTint;
   command.blendMode = g_activeRuntime->blendMode;
   command.transform = g_activeRuntime->currentTransform;
-  g_activeRuntime->scene.imageAssets[asset->id] = *asset;
   AppendSceneCommand(g_activeRuntime, command);
   return JSValueMakeUndefined(ctx);
 }
@@ -825,7 +792,7 @@ JSValueRef JsMomentumNativeLoadImage(
   }
 
   const std::string normalizedSource = NormalizeImageSource(JsValueToStdString(ctx, arguments[0]));
-  const std::string resolvedPath = ResolveImagePath(normalizedSource);
+  const std::string resolvedPath = runtime_internal::ResolveAssetPath(normalizedSource);
   const int imageId = g_activeRuntime->nextImageId++;
   RuntimeImageAsset asset;
   asset.id = imageId;
@@ -867,7 +834,7 @@ JSValueRef JsMomentumNativeBackgroundImage(
 
   SceneCommand command;
   command.type = "image";
-  command.imageId = asset->id;
+  command.imageId = CaptureSceneImage(g_activeRuntime->scene, *asset, g_activeRuntime->nextImageId);
   command.x = {"pixels", 0.0};
   command.y = {"pixels", 0.0};
   command.width = {"pixels", std::max(1.0, g_activeRuntime->scene.canvasWidth)};
@@ -882,7 +849,6 @@ JSValueRef JsMomentumNativeBackgroundImage(
   };
   command.blendMode = BLEND_MODE_BLEND;
   command.transform = MakeIdentityTransform();
-  g_activeRuntime->scene.imageAssets[asset->id] = *asset;
   AppendSceneCommand(g_activeRuntime, command);
 
   if (g_activeRuntime->canvasImageId == asset->id) {
@@ -943,8 +909,12 @@ JSValueRef JsMomentumNativeImageLoadPixels(
   if (!asset) {
     return JSObjectMakeArray(ctx, 0, NULL, NULL);
   }
+  const auto started = std::chrono::steady_clock::now();
   EnsureCpuPixelsMaterialized(asset, false);
-  return MakePixelsArray(ctx, *asset);
+  JSObjectRef pixels = MakePixelsArray(ctx, *asset, exception);
+  if (g_activeRuntime) g_activeRuntime->pixelTransferMs +=
+    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+  return pixels ? pixels : JSValueMakeUndefined(ctx);
 }
 
 JSValueRef JsMomentumNativeImageUpdatePixels(
@@ -1252,9 +1222,8 @@ JSValueRef JsMomentumNativeImageMask(
 
     SceneCommand command;
     command.type = "mask";
-    command.maskImageId = maskAsset->id;
+    command.maskImageId = CaptureSceneImage(g_activeRuntime->scene, *maskAsset, g_activeRuntime->nextImageId);
     AppendSceneCommand(g_activeRuntime, command);
-    g_activeRuntime->scene.imageAssets[maskAsset->id] = *maskAsset;
     RefreshSceneBackedCanvasAssetFromScene(target->id);
     return MakeCurrentImageDescriptorObject(ctx, target->id);
   }
@@ -1320,7 +1289,7 @@ JSValueRef JsMomentumNativeImageCopy(
 
     SceneCommand command;
     command.type = "image";
-    command.imageId = sourceAsset->id;
+    command.imageId = CaptureSceneImage(g_activeRuntime->scene, *sourceAsset, g_activeRuntime->nextImageId);
     command.x = {"pixels", values[4]};
     command.y = {"pixels", values[5]};
     command.width = {"pixels", values[6]};
@@ -1333,7 +1302,6 @@ JSValueRef JsMomentumNativeImageCopy(
     command.imageHasTint = false;
     command.blendMode = BLEND_MODE_BLEND;
     AppendSceneCommand(g_activeRuntime, command);
-    g_activeRuntime->scene.imageAssets[sourceAsset->id] = *sourceAsset;
     RefreshSceneBackedCanvasAssetFromScene(target->id);
     return MakeCurrentImageDescriptorObject(ctx, target->id);
   }
@@ -1413,7 +1381,7 @@ JSValueRef JsMomentumNativeImageBlend(
 
     SceneCommand command;
     command.type = "image";
-    command.imageId = sourceAsset->id;
+    command.imageId = CaptureSceneImage(g_activeRuntime->scene, *sourceAsset, g_activeRuntime->nextImageId);
     command.x = {"pixels", values[4]};
     command.y = {"pixels", values[5]};
     command.width = {"pixels", values[6]};
@@ -1426,7 +1394,6 @@ JSValueRef JsMomentumNativeImageBlend(
     command.imageHasTint = false;
     command.blendMode = normalizedBlendMode;
     AppendSceneCommand(g_activeRuntime, command);
-    g_activeRuntime->scene.imageAssets[sourceAsset->id] = *sourceAsset;
     RefreshSceneBackedCanvasAssetFromScene(target->id);
     return MakeCurrentImageDescriptorObject(ctx, target->id);
   }

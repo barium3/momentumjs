@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' file: data: blob: momentum-asset://files https://momentum-assets.invalid; img-src 'self' file: data: blob: momentum-asset://files https://momentum-assets.invalid; object-src 'none'; frame-src 'none'">
+<title>Momentum sketch analysis</title>
+<body>
+  <script src="../../js/vendor/p5.min.js"></script>
+  <script src="../../js/vendor/acorn.min.js"></script>
+  <script src="../../bundle/includes/registry.js"></script>
+  <script src="../../js/compiler/core/ast.js"></script>
+  <script src="../../js/compiler/core/context.js"></script>
+  <script src="../../js/compiler/core/symbols.js"></script>
+  <script src="../../js/compiler/core/semantics.js"></script>
+  <script src="../../js/compiler/core/typeInference.js"></script>
+  <script src="../../js/compiler/core/callValidation.js"></script>
+  <script src="../../js/compiler/collectors/entryPoints.js"></script>
+  <script src="../../js/compiler/collectors/globalBindings.js"></script>
+  <script src="../../js/compiler/collectors/environmentConfig.js"></script>
+  <script src="../../js/compiler/collectors/controllerCollection.js"></script>
+  <script src="../../js/compiler/collectors/assetCollection.js"></script>
+  <script src="../../js/compiler/validators/undeclaredIdentifiers.js"></script>
+  <script src="../../js/compiler/validators/assetValidationPass.js"></script>
+  <script src="../../js/compiler/validators/callValidationPass.js"></script>
+  <script src="../../js/compiler/analyzers/conditionAnalysis.js"></script>
+  <script src="../../js/compiler/analyzers/loopAnalysis.js"></script>
+  <script src="../../js/compiler/analyzers/backgroundAnalysis.js"></script>
+  <script src="../../js/compiler/analyzers/dependencyAnalysis.js"></script>
+  <script src="../../js/compiler/analyzers/runtimeAnalysis.js"></script>
+  <script src="../../js/compiler/analyzers/codeCueSafety.js"></script>
+  <script src="../../js/compiler/rewriters/callsiteInstrumentation.js"></script>
+  <script src="../../js/compiler/rewriters/reservedData.js"></script>
+  <script src="../../js/compiler/compilerPipeline.js"></script>
+  <script src="../../js/plugin/asset.js"></script>
+  <script src="../../js/ui/editor/bitmapControllerBootstrap.js"></script>
+  <script src="../../js/analyzer/shared/ast.js"></script>
+  <script src="../../js/analyzer/shared/registry.js"></script>
+  <script src="../../js/analyzer/analysis/conditions.js"></script>
+  <script src="../../js/analyzer/analysis/loops.js"></script>
+  <script src="../../js/analyzer/analysis/dependencies.js"></script>
+  <script src="../../js/analyzer/runtime/stubs.js"></script>
+  <script src="../../js/analyzer/runtime/loaders.js"></script>
+  <script src="../../js/analyzer/runtime/expose.js"></script>
+  <script src="../../js/analyzer/runtime/index.js"></script>
+  <script src="../../js/analyzer/assets/io.js"></script>
+  <script src="../../js/analyzer/assets/fonts.js"></script>
+  <script src="../../js/analyzer/assets/images.js"></script>
+  <script src="../../js/analyzer/index.js"></script>
+  <script src="run.js"></script>
+</body>

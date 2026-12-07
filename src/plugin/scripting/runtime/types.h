@@ -11,6 +11,7 @@
 #include "controllers/types.h"
 #include "scene/types.h"
 #include "scripting/runtime/loop_control.h"
+#include "scripting/runtime/frame_cache.h"
 
 namespace momentum {
 
@@ -23,6 +24,12 @@ struct RuntimeEngineState : RuntimeStyleState {
   A_u_long noiseSeed = 0x12345678UL;
   int noiseOctaves = 4;
   double noiseFalloff = 0.5;
+  PF_InData* getterInput = nullptr; // valid only during the current host invocation
+  std::array<GetterSample, kControllerSlotCount> getterSamples{};
+  std::array<GetterSample, kControllerSlotCount> propertyGetterSamples{};
+  std::array<int, kControllerSlotCount> getterImageIds{};
+  std::array<int, kControllerSlotCount> getterResourceIds{};
+  std::array<std::string, kControllerSlotCount> getterFingerprints{};
   int nextImageId = 1;
   int canvasImageId = 0;
   std::uint64_t sceneVersion = 0;
@@ -39,6 +46,12 @@ struct RuntimeEngineState : RuntimeStyleState {
 };
 
 struct JsHostRuntime : RuntimeEngineState {
+  // Host cancellation is control flow, even if user JS catches the exception.
+  bool renderCancelled = false;
+  double pixelTransferMs = 0.0;
+  std::array<std::shared_ptr<const RuntimeImageAsset>, kControllerSlotCount> getterSourceImages{};
+  std::array<std::string, kControllerSlotCount> getterSourceKeys{};
+  std::array<std::string, kControllerSlotCount> getterSourceFingerprints{};
   ScenePayload scene;
   std::vector<RuntimeSnapshot> stateStack;
   std::vector<VertexSpec> shapeVertices;
@@ -75,13 +88,6 @@ struct RuntimeSoftCodeCue {
 };
 
 struct CachedSketchState {
-  struct FrameSnapshot {
-    long frame = 0;
-    ScenePayload scene;
-    ControllerPoolState controllerState;
-    bool hasControllerState = false;
-  };
-
   JSGlobalContextRef context = NULL;
   JSValueRef drawFn = NULL;
   ScenePayload latestScene;
@@ -106,16 +112,14 @@ struct CachedSketchState {
   bool controllerHistoryDirty = false;
   long controllerHistoryDirtyFrame = -1;
   bool valid = false;
-  std::unordered_map<long, FrameSnapshot> exactSnapshots;
-  std::vector<long> exactSnapshotOrder;
-  // Immutable per-frame command deltas shared by every raster backend.
-  std::unordered_map<long, ScenePayload> frameScenes;
+  FrameHistory history;
   std::unordered_map<long, std::uint64_t> frameControllerTimelineHashes;
 };
 
 struct RuntimeSketchBundle {
   int bundleVersion = 0;
   std::string runtimeTarget;
+  std::string assetRoot;
   std::string sourcePath;
   std::string sourceText;
   std::string sourceHash;
@@ -139,6 +143,8 @@ struct RuntimeSketchBundle {
   long checkpointInterval = 12;
   bool hasEmbeddedSource = false;
 };
+
+extern thread_local const RuntimeSketchBundle* g_activeRuntimeDocument;
 
 constexpr std::size_t kDefaultRecentFrameBudgetBytes = 512ULL * 1024ULL * 1024ULL;
 

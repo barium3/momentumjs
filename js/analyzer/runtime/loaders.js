@@ -15,53 +15,19 @@ function getMomentumLoadedImageStore() {
   return ensureMomentumStore("__momentumLoadedImages", {});
 }
 
-function normalizeMomentumImagePath(path) {
-  return String(path || "")
-    .replace(/\\/g, "/")
-    .replace(/^\/+/, "");
-}
-
-function getMomentumUserDirectory() {
-  if (!window.extensionPath) {
-    return null;
-  }
-  return String(window.extensionPath).replace(/[\\\/]+$/, "") + "/user";
-}
-
-function pathToFileUrl(fullPath) {
-  if (!fullPath) {
-    return null;
-  }
-  var normalized = String(fullPath).replace(/\\/g, "/");
-  var encoded = encodeURI(normalized);
-  if (/^[A-Za-z]:\//.test(normalized)) {
-    return "file:///" + encoded;
-  }
-  if (normalized.charAt(0) !== "/") {
-    return "file:///" + encoded;
-  }
-  return "file://" + encoded;
-}
-
 function resolveMomentumImageSource(path) {
-  var relativePath = normalizeMomentumImagePath(path);
+  var relativePath = String(path || "").replace(/\\/g, "/");
   var metadataStore = getMomentumImageMetadataStore();
   var metadata = metadataStore[relativePath] || null;
   var fullPath =
     metadata && metadata.path
       ? metadata.path
-      : (function () {
-          var userDir = getMomentumUserDirectory();
-          if (!userDir || !relativePath) {
-            return null;
-          }
-          return userDir.replace(/\\/g, "/") + "/" + relativePath;
-        })();
+      : window.momentumPluginAsset.resolveAssetPath(path);
 
   return {
     relativePath: relativePath,
     fullPath: fullPath,
-    resolvedUrl: fullPath ? pathToFileUrl(fullPath) : relativePath,
+    resolvedUrl: fullPath ? window.momentumPluginAsset.fileUrl(fullPath) : relativePath,
     metadata: metadata,
   };
 }

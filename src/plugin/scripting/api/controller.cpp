@@ -1,6 +1,9 @@
+#include "controllers/getter_native.h"
 #include "scripting/api/callbacks/data.h"
 
 #include <sstream>
+#include <cmath>
+#include "controllers/getter_binding.h"
 
 namespace momentum {
 
@@ -14,6 +17,8 @@ var __momentumControllerKind = {
   checkbox: 3,
   select: 4,
   point: 5,
+  pixelGetter: 6,
+  propertyGetter: 7,
 };
 
 var __momentumControllerSlotCounters = {
@@ -23,6 +28,8 @@ var __momentumControllerSlotCounters = {
   checkbox: 0,
   select: 0,
   point: 0,
+  pixelGetter: 0,
+  propertyGetter: 0,
 };
 
 var __momentumControllerRuntimeValues = {
@@ -32,6 +39,8 @@ var __momentumControllerRuntimeValues = {
   checkbox: [],
   select: [],
   point: [],
+  pixelGetter: [],
+  propertyGetter: [],
 };
 
 // Controller callbacks are executable runtime resources and must not be
@@ -44,6 +53,8 @@ var __momentumControllerChangeHandlers = {
   checkbox: [],
   select: [],
   point: [],
+  pixelGetter: [],
+  propertyGetter: [],
 };
 if (typeof __momentumBaselineGlobals === "object") {
   __momentumBaselineGlobals.__momentumControllerChangeHandlers = true;
@@ -57,6 +68,8 @@ function __momentumControllerRuntimeKey(kind) {
     case __momentumControllerKind.checkbox: return "checkbox";
     case __momentumControllerKind.select: return "select";
     case __momentumControllerKind.point: return "point";
+    case __momentumControllerKind.pixelGetter: return "pixelGetter";
+    case __momentumControllerKind.propertyGetter: return "propertyGetter";
     default: return "";
   }
 }
@@ -75,6 +88,10 @@ function __momentumCloneControllerData(value) {
 
 function __momentumControllerValuesEqual(left, right) {
   if (left === right) return true;
+  if (left && right && typeof left === "object" && typeof right === "object" &&
+      typeof left.fingerprint === "string" && typeof right.fingerprint === "string") {
+    return left.fingerprint === right.fingerprint;
+  }
   if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) {
     return false;
   }
@@ -308,6 +325,14 @@ function __momentumApplyControllerState(nextState, notifyChanges) {
         return __momentumNormalizePointValue(value);
       })
     : [];
+  __momentumControllerRuntimeValues.pixelGetter = Array.isArray(nextState.pixelGetters) ? nextState.pixelGetters : [];
+  __momentumControllerRuntimeValues.propertyGetter = Array.isArray(nextState.propertyGetters) ? nextState.propertyGetters : [];
+  __momentumControllerRuntimeValues.pixelGetter.forEach(function(sample, slot) {
+    if (__momentumControllerChangeHandlers.pixelGetter[slot]) {
+      sample.image = __momentumNativeGetterImage(slot);
+      sample.fingerprint = sample.image ? sample.image.fingerprint : sample.fingerprint;
+    }
+  });
   if (notifyChanges !== false) {
     __momentumDispatchControllerChanges(previousValues);
   }
@@ -640,8 +665,81 @@ function createPoint(defaultX, defaultY) {
   });
 }
 
+function __momentumCreateGetterController(kind, data) {
+  data = __momentumCloneControllerData(data || {});
+  var slot = __momentumClaimControllerSlot(kind, data._controllerSlot);
+  data._controllerSlot = slot;
+  var imageValue = null;
+  var imageSample = null;
+  function sample() {
+    return __momentumControllerRuntimeValues[kind][slot] || {
+      info: { status: "unbound" }, value: null, image: null,
+    };
+  }
+  var result = {
+    __momentumController: true,
+    __momentumType: kind === "pixelGetter" ? "PixelGetter" : "PropertyGetter",
+    _controllerSlot: slot,
+    _controllerData: data,
+    value: function() {
+      var current = sample();
+      if (current.info && current.info.status === "unsupported") {
+        throw new Error(current.info.message || "Unsupported getter source.");
+      }
+      if (kind === "propertyGetter") return __momentumCloneControllerData(current.value);
+      if (!current.image) current.image = __momentumNativeGetterImage(slot);
+      if (!current.image) return null;
+      if (!imageValue || imageSample !== current) {
+        imageValue = __momentumCreateImage(current.image);
+        imageSample = current;
+      }
+      return imageValue;
+    },
+    info: function() { return __momentumCloneControllerData(sample().info); },
+  };
+  if (kind === "propertyGetter") {
+    result.type = function() { var info = sample().info; return info && info.status === "ready" ? info.type : null; };
+    result.isBound = function() { var info = sample().info; return !!info && (info.status === "ready" || info.status === "unsupported"); };
+    result.valueAtTime = function(seconds) {
+      if (typeof seconds !== "number" || !isFinite(seconds)) throw new TypeError("valueAtTime() requires a finite time in seconds.");
+      var info = sample().info;
+      if (info && info.status === "unsupported") throw new Error(info.message || "Unsupported getter source.");
+      if (!info || info.status !== "ready") return null;
+      return __momentumCloneControllerData(__momentumNativeGetterPropertyAtTime(slot, seconds));
+    };
+  }
+  if (kind === "pixelGetter") {
+    result.width = function() { var s = sample(); return s.width || 0; };
+    result.height = function() { var s = sample(); return s.height || 0; };
+  }
+  return __momentumAttachControllerEvents(result, __momentumControllerKind[kind]);
+}
+
+function __momentumGetterSourceArgs(kind, argsLike) {
+  var args = Array.prototype.slice.call(argsLike);
+  if (!args.length) return {};
+  if ((kind === "pixelGetter" && args.length !== 1 && args.length !== 2) ||
+      (kind === "propertyGetter" && args.length !== 3))
+    throw new TypeError("Invalid getter arguments. Use (comp[, layer]) or (comp, layer, path).");
+  for (var i = 0; i < Math.min(2, args.length); i++)
+    if (typeof args[i] !== "string" || !args[i]) throw new TypeError("Getter source names must be nonempty strings.");
+  if (kind === "propertyGetter" && !(typeof args[2] === "string" && args[2].length) &&
+      !(Array.isArray(args[2]) && args[2].length && args[2].every(function(p) { return typeof p === "string" && p.length; })))
+    throw new TypeError("Property path must be a nonempty string or array of names.");
+  return { sourceArgs: args };
+}
+function getPixels(comp, layer) {
+  return __momentumCreateGetterController("pixelGetter", __momentumGetterSourceArgs("pixelGetter", arguments));
+}
+function getProperty(comp, layer, path) {
+  return __momentumCreateGetterController("propertyGetter", __momentumGetterSourceArgs("propertyGetter", arguments));
+}
+
 function __momentumReviveControllerValue(value) {
   if (!value || typeof value !== "object") return value;
+  if (value.__momentumType === "PixelGetter" || value.__momentumType === "PropertyGetter") {
+    return __momentumCreateGetterController(value.__momentumType === "PixelGetter" ? "pixelGetter" : "propertyGetter", value._controllerData || value);
+  }
   if (value.__momentumType === "SliderController") {
     return __momentumCreateSliderController(value._controllerData || value);
   }
@@ -734,6 +832,19 @@ std::string BuildControllerStateApplyScript(
     const ControllerPointValue& point = state.points[index];
     stream << '[' << point.x << ',' << point.y << ']';
   }
+  auto appendGetters = [&](const char* name, const auto& samples) {
+    stream << "]," << name << ":[";
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+      if (index) stream << ',';
+      const GetterSample& sample = samples[index];
+      stream << "{info:" << sample.infoJson << ",value:" << sample.valueJson
+             << ",fingerprint:" << GetterJsonString(sample.fingerprint) << ",image:";
+      stream << "null,width:" << sample.width << ",height:" << sample.height;
+      stream << '}';
+    }
+  };
+  appendGetters("pixelGetters", state.pixelGetters);
+  appendGetters("propertyGetters", state.propertyGetters);
   stream << "]}," << (notifyChanges ? "true" : "false") << ')';
   return stream.str();
 }
@@ -741,11 +852,25 @@ std::string BuildControllerStateApplyScript(
 }  // namespace
 
 bool ApplyControllerStateToRuntime(
+  PF_InData* input,
+  JsHostRuntime* runtime,
   JSContextRef ctx,
   const ControllerPoolState& state,
   bool notifyChanges,
   std::string* errorMessage
 ) {
+  struct ActiveScope {
+    JsHostRuntime* previous;
+    explicit ActiveScope(JsHostRuntime* value) : previous(g_activeRuntime) { g_activeRuntime = value; }
+    ~ActiveScope() { g_activeRuntime = previous; }
+  } active(runtime);
+  if (runtime) {
+    runtime->getterInput = input;
+    runtime->getterSamples = state.pixelGetters;
+    runtime->propertyGetterSamples = state.propertyGetters;
+    runtime->getterImageIds.fill(0);
+    runtime->getterFingerprints.fill({});
+  }
   return runtime_internal::EvaluateScript(
     ctx,
     BuildControllerStateApplyScript(state, notifyChanges),
@@ -753,6 +878,79 @@ bool ApplyControllerStateToRuntime(
     NULL,
     errorMessage
   );
+}
+
+JSValueRef JsMomentumNativeGetterPropertyAtTime(JSContextRef ctx, JSObjectRef, JSObjectRef,
+  std::size_t count, const JSValueRef args[], JSValueRef* exception) {
+  if (!g_activeRuntime || !g_activeRuntime->getterInput || count < 2) return JSValueMakeNull(ctx);
+  const double slot = JSValueToNumber(ctx, args[0], nullptr);
+  const double seconds = JSValueToNumber(ctx, args[1], nullptr);
+  if (!std::isfinite(slot) || slot < 0 || slot >= kControllerSlotCount || std::floor(slot) != slot || !std::isfinite(seconds)) return JSValueMakeNull(ctx);
+  const auto& current = g_activeRuntime->propertyGetterSamples[static_cast<int>(slot)];
+  if (current.bindingJson.empty()) return JSValueMakeNull(ctx);
+  GetterSample sample;
+  std::string error;
+  auto* input = g_activeRuntime->getterInput;
+  if (!CheckoutGetterSample(input, input->current_time, current.bindingJson, false, &sample, &error, &seconds)) {
+    JSStringRef message = JSStringCreateWithUTF8CString(error.c_str());
+    JSValueRef arg = JSValueMakeString(ctx, message);
+    if (exception) *exception = JSObjectMakeError(ctx, 1, &arg, nullptr);
+    JSStringRelease(message);
+    return JSValueMakeNull(ctx);
+  }
+  JSStringRef text = JSStringCreateWithUTF8CString(sample.valueJson.c_str());
+  JSValueRef value = JSValueMakeFromJSONString(ctx, text);
+  JSStringRelease(text);
+  return value ? value : JSValueMakeNull(ctx);
+}
+
+JSValueRef JsMomentumNativeGetterImage(JSContextRef ctx, JSObjectRef, JSObjectRef,
+  std::size_t count, const JSValueRef args[], JSValueRef* exception) {
+  if (!g_activeRuntime || !count) return JSValueMakeNull(ctx);
+  const double number = JSValueToNumber(ctx, args[0], nullptr);
+  if (!std::isfinite(number) || number < 0 || number >= kControllerSlotCount || std::floor(number) != number) return JSValueMakeNull(ctx);
+  const int slot = static_cast<int>(number);
+  int& imageId = g_activeRuntime->getterImageIds[slot];
+  if (imageId < 0) return JSValueMakeNull(ctx);
+  const GetterSample& sample = g_activeRuntime->getterSamples[slot];
+  if (!imageId) {
+    std::string error;
+    // Keep the original source snapshot separate from the editable Image asset.
+    // Settled-display evaluation can apply the same frame twice; it must not
+    // render AE twice, nor reuse pixels changed by the user's updatePixels().
+    auto& image = g_activeRuntime->getterSourceImages[slot];
+    auto& key = g_activeRuntime->getterSourceKeys[slot];
+    auto& sourceFingerprint = g_activeRuntime->getterSourceFingerprints[slot];
+    const std::string sourceKey=sample.fingerprint+NativeGetterCacheSuffix(sample);
+    if (!image || key != sourceKey) {
+      image = ReadGetterPixels(g_activeRuntime->getterInput, sample, &sourceFingerprint, &error);
+      key = sourceKey;
+    }
+    g_activeRuntime->getterFingerprints[slot] = sourceFingerprint;
+    if (!error.empty()) {
+      if (error == "render-cancelled") g_activeRuntime->renderCancelled = true;
+      JSStringRef message = JSStringCreateWithUTF8CString(error.c_str());
+      JSValueRef arg = JSValueMakeString(ctx, message);
+      if (exception) *exception = JSObjectMakeError(ctx, 1, &arg, nullptr);
+      JSStringRelease(message);
+      return JSValueMakeNull(ctx);
+    }
+    if (!image) { imageId = -1; return JSValueMakeNull(ctx); }
+    RuntimeImageAsset asset = *image;
+    int& resourceId = g_activeRuntime->getterResourceIds[slot];
+    if (!resourceId) resourceId = g_activeRuntime->nextImageId++;
+    imageId = asset.id = resourceId;
+    auto prior = g_activeRuntime->imageAssets.find(resourceId);
+    if (prior != g_activeRuntime->imageAssets.end()) asset.version = prior->second.version + 1;
+    g_activeRuntime->imageAssets[imageId] = std::move(asset);
+  }
+  std::ostringstream json;
+  json << "{\"id\":" << imageId << ",\"width\":" << sample.width << ",\"height\":" << sample.height
+       << ",\"pixelDensity\":1,\"loaded\":true,\"source\":\"AE\",\"fingerprint\":"
+       << GetterJsonString(g_activeRuntime->getterFingerprints[slot]) << '}';
+  JSStringRef text = JSStringCreateWithUTF8CString(json.str().c_str());
+  JSValueRef result = JSValueMakeFromJSONString(ctx, text); JSStringRelease(text);
+  return result ? result : JSValueMakeNull(ctx);
 }
 
 const char* GetControllerBootstrapScript() {

@@ -14,7 +14,9 @@ enum ParamIndex {
     PARAM_CONTROLLER_SLOT_BASE + (kControllerSlotCount * kControllerParamKindsPerSlot),
   PARAM_CODE_COMMIT = PARAM_CONTROLLER_AFTER,
   PARAM_DEFAULT_CODE,
-  PARAM_COUNT,
+  PARAM_RETIRED_CONTROLLER_PANEL,
+  PARAM_NATIVE_GETTER_BASE,
+  PARAM_COUNT = PARAM_NATIVE_GETTER_BASE + kGetterSlotCount,
 };
 
 // Keep the ids written into existing AE projects stable. Disk id 1 belonged to
@@ -24,7 +26,7 @@ constexpr int kCreationTokenParamDiskId = 2;
 constexpr int kControllerSlotDiskIdBase = 3;
 constexpr int kCodeSnapshotParamDiskId =
   kControllerSlotDiskIdBase +
-  (kControllerSlotCount * kControllerParamKindsPerSlot) +
+  (kControllerSlotCount * kControllerParamDiskIdsPerSlot) +
   1;
 constexpr int kCodeCommitParamDiskId = kCodeSnapshotParamDiskId + 1;
 constexpr int kDefaultCodeParamDiskId = kCodeCommitParamDiskId + 1;
@@ -35,12 +37,32 @@ constexpr int kRetiredRestartArbitraryParamDiskId =
 constexpr int kRestartCueParamDiskId =
   kRetiredRestartArbitraryParamDiskId + 1;
 
+constexpr int kGetterParamDiskIdBase = kRestartCueParamDiskId + 1;
+constexpr int kRetiredControllerPanelParamDiskId = kGetterParamDiskIdBase + kGetterSlotCount;
+
+constexpr int NativeGetterParamIndex(int slot) { return PARAM_NATIVE_GETTER_BASE + slot; }
+constexpr int NativeGetterParamDiskId(int slot) { return kRetiredControllerPanelParamDiskId + 1 + slot; }
+
+constexpr int GetterParamIndex(int slot) {
+  return PARAM_CONTROLLER_SLOT_BASE + slot * kControllerParamKindsPerSlot + 7;
+}
+constexpr int GetterParamDiskId(int slot) { return kGetterParamDiskIdBase + slot; }
+constexpr bool IsGetterParamIndex(int index) {
+  return index >= PARAM_CONTROLLER_SLOT_BASE && index < PARAM_CONTROLLER_AFTER &&
+    (index - PARAM_CONTROLLER_SLOT_BASE) % kControllerParamKindsPerSlot == 7;
+}
+constexpr int GetterSlotFromParamIndex(int index) {
+  return IsGetterParamIndex(index)
+    ? (index - PARAM_CONTROLLER_SLOT_BASE) / kControllerParamKindsPerSlot
+    : -1;
+}
+
 constexpr int ControllerSlotParamBaseIndex(int slot) {
   return PARAM_CONTROLLER_SLOT_BASE + (slot * kControllerParamKindsPerSlot);
 }
 
 constexpr int ControllerSlotParamBaseDiskId(int slot) {
-  return kControllerSlotDiskIdBase + (slot * kControllerParamKindsPerSlot);
+  return kControllerSlotDiskIdBase + (slot * kControllerParamDiskIdsPerSlot);
 }
 
 constexpr int ControllerPointParamIndex(int slot) {

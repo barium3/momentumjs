@@ -221,6 +221,10 @@ circle(x, 50, 10);
 
 - `frameCount` increments only when the user's `draw()` actually runs. A paused
   AE timeline frame does not increment it.
+- Bitmap timing change for both new and existing projects: at the start of a
+  sketch, `setup()` and the first `draw()` run at time zero. At 30 fps, the next
+  scheduled draw sees `frameCount === 2` at 1/30 s. Old projects that relied on
+  the former extra first draw can therefore render differently after updating.
 - Use it for frame-based animation logic.
 
 ---

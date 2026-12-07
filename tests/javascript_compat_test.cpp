@@ -13,6 +13,15 @@
 
 namespace {
 
+JSValueRef RaiseError(JSContextRef context, JSObjectRef, JSObjectRef,
+  std::size_t, const JSValueRef[], JSValueRef* exception) {
+  JSStringRef text = JSStringCreateWithUTF8CString("getter failed");
+  JSValueRef message = JSValueMakeString(context, text);
+  *exception = JSObjectMakeError(context, 1, &message, nullptr);
+  JSStringRelease(text);
+  return JSValueMakeNull(context);
+}
+
 JSValueRef AddOne(
   JSContextRef context,
   JSObjectRef function,
@@ -213,6 +222,35 @@ int main() {
       std::fabs(JSValueToNumber(context, numeric, nullptr) - 42.0) < 1e-9,
       "native callback returned the wrong number"
     );
+
+  JSStringRef unicode = JSStringCreateWithUTF8CString("A\xe4\xb8\xad\xf0\x9f\x98\x80");
+  const JSChar* characters = JSStringGetCharactersPtr(unicode);
+  ok = Expect(JSStringGetLength(unicode) == 4 && characters &&
+    characters[0] == 'A' && characters[1] == 0x4e2d &&
+    characters[2] == 0xd83d && characters[3] == 0xde00,
+    "UTF-16 conversion lost CJK or surrogate pairs") && ok;
+  JSStringRef roundTrip = JSStringCreateWithCharacters(characters, JSStringGetLength(unicode));
+  char bytes[32]{};
+  JSStringGetUTF8CString(roundTrip, bytes, sizeof(bytes));
+  ok = Expect(std::string(bytes) == "A\xe4\xb8\xad\xf0\x9f\x98\x80",
+    "UTF-16 property text did not round trip") && ok;
+  JSStringRelease(roundTrip);
+  JSStringRelease(unicode);
+  ok = Expect(JSValueIsNumber(context, numeric) &&
+    !JSValueIsNumber(context, Evaluate(context, "'42'", &exception)),
+    "number predicate coerced a string") && ok;
+  ok = Expect(JSValueIsArray(context, Evaluate(context, "[]", &exception)) &&
+    !JSValueIsArray(context, Evaluate(context, "({length:0})", &exception)),
+    "array predicate accepted an ordinary object") && ok;
+  JSStringRef errorName = JSStringCreateWithUTF8CString("nativeRaiseError");
+  JSObjectSetProperty(context, global, errorName,
+    JSObjectMakeFunctionWithCallback(context, errorName, RaiseError),
+    kJSPropertyAttributeNone, nullptr);
+  JSStringRelease(errorName);
+  ok = Expect(ToString(context, Evaluate(context,
+    "(()=>{try{nativeRaiseError()}catch(e){return (e instanceof Error)+':'+e.message}})()",
+    &exception)) == "true:getter failed" && !exception,
+    "native getter error did not reach JavaScript as Error") && ok;
 
   JSValueRef json = Evaluate(
     context,

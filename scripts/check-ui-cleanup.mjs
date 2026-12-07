@@ -377,7 +377,7 @@ assert.doesNotMatch(
 );
 assert.match(
   bitmapControllerBootstrapSource,
-  /function createWindowBindingSession[\s\S]*function bindControllerBootstrapStubs[\s\S]*function runBitmapControllerBootstrap/,
+  /function createWindowBindingSession[\s\S]*function bindControllerBootstrapStubs[\s\S]*function discoverBitmapControllers/,
   "one focused module must own the temporary bitmap Controller runtime",
 );
 assert.doesNotMatch(
@@ -386,11 +386,11 @@ assert.doesNotMatch(
   "the Code Executor must not reimplement bitmap Controller bootstrap logic",
 );
 assert.ok(
-  html.indexOf('src="js/ui/editor/bitmapControllerBootstrap.js"') <
-    html.indexOf('src="js/ui/editor/codeExecutor.js"'),
-  "the bitmap Controller bootstrap must load before the Code Executor",
+  !html.includes('src="js/ui/editor/bitmapControllerBootstrap.js"') &&
+    read("js/analysis-host/index.html").includes("bitmapControllerBootstrap.js"),
+  "only the independently terminable helper should load the bitmap bootstrap",
 );
-assert.doesNotMatch(editorManagerSource, /function expectExtendScriptOk\s*\(/);
+assert.doesNotMatch(read("js/ui/editor/editorManager.js"), /function expectExtendScriptOk\s*\(/);
 assert.doesNotMatch(
   editorManagerSource,
   /function (?:normalizeSource|buildRuntimeBundle|buildCodeCueBundle|validateCodeCueContract|formatDiagnostic)\s*\(/,
@@ -765,6 +765,24 @@ assert.equal(
 );
 interactionsDocumentFocused = true;
 
+// Real repeated keystrokes must not be mistaken for DOM/CEP echoes.
+for (const modifier of ["metaKey", "ctrlKey"]) {
+  const undoKey = () => keyboardEvent({key: "z", code: "KeyZ", [modifier]: true});
+  const before = editorTriggers.filter(e => e.action === "undo").length;
+  const first = undoKey();
+  eventHub.dispatch("keydown", first);
+  eventHub.dispatch("keydown", first);
+  eventHub.dispatch("momentum:cep-keydown", {detail: undoKey()});
+  eventHub.dispatch("keydown", undoKey());
+  eventHub.dispatch("momentum:cep-keydown", {detail: undoKey()});
+  assert.equal(editorTriggers.filter(e => e.action === "undo").length - before, 2,
+    "two rapid undo presses produce two actions, even with duplicate delivery");
+  assert.equal(first.defaultPrevented, true);
+  eventHub.dispatch("keyup", keyboardEvent({key: "Meta", code: "MetaLeft"}));
+}
+assert.doesNotMatch(read("js/ui/editor/editorManager.js"), /auto-indent-correction|scheduleIndentCorrection/,
+  "deferred indentation must not add edits after typing or undo");
+
 let registeredProvider = null;
 let disposedProviderCount = 0;
 let compilerOptions = null;
@@ -784,7 +802,8 @@ const autocompleteContext = {
         Variable: 6,
       },
       registerCompletionItemProvider(language, provider) {
-        assert.equal(language, "javascript");
+        assert.equal(language.language, "javascript");
+        assert.equal(language.exclusive, true);
         registeredProvider = provider;
         return {
           dispose() {

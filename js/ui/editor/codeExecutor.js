@@ -3,54 +3,7 @@
 window.codeExecutor = (function () {
   const ERROR_PREFIX = "ERROR:";
 
-  let imageAnalyzer = null;
-  let p5Analyzer = null;
   let fontAnalyzer = null;
-  const bitmapControllerBootstrap =
-    window.momentumBitmapControllerBootstrap.createService({
-      absolutizeBitmapAssetCalls:
-        window.momentumPluginAsset.absolutizeBitmapAssetCalls,
-      buildExecutionPlan,
-      getCompiler: function () {
-        return window.sketchCompiler;
-      },
-    });
-
-  function getImageAnalyzer() {
-    if (!imageAnalyzer) {
-      imageAnalyzer = new window.ImageAnalyzer();
-    }
-    return imageAnalyzer;
-  }
-
-  async function collectAndLoadImages(code, compiled) {
-    const analyzer = getImageAnalyzer();
-    const imagePaths =
-      compiled &&
-      compiled.assets &&
-      Array.isArray(compiled.assets.images)
-        ? new Set(compiled.assets.images)
-        : analyzer.collectImagesFromCode(code);
-    if (imagePaths.size === 0) {
-      return {};
-    }
-
-    const loadedImages = await analyzer.loadImagesFromFrontend(imagePaths);
-
-    if (!window.__momentumImageMetadata) {
-      window.__momentumImageMetadata = {};
-    }
-    for (const [path, info] of Object.entries(loadedImages)) {
-      if (info.success) {
-        window.__momentumImageMetadata[path] = {
-          width: info.width,
-          height: info.height,
-          path: info.path,
-        };
-      }
-    }
-    return loadedImages;
-  }
 
   async function collectFontMetrics(code, compiled) {
     const analyzer = getFontAnalyzer();
@@ -148,56 +101,6 @@ window.codeExecutor = (function () {
 
   function escapeRegex(string) {
     return string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  }
-
-  function getP5Analyzer() {
-    if (!p5Analyzer) {
-      p5Analyzer = new window.P5Analyzer({
-        timeout: 2000,
-      });
-    }
-    return p5Analyzer;
-  }
-
-  // Runtime analysis runs in two modes: full-program and setup/draw separation.
-  async function fullAnalyzeAsync(code, staticAnalysis, compiledDependencies) {
-    const analyzer = getP5Analyzer();
-    try {
-      return await analyzer.fullAnalyze(
-        code,
-        staticAnalysis,
-        compiledDependencies,
-      );
-    } catch (error) {
-      return null;
-    }
-  }
-
-  async function analyzeSeparatedAsync(
-    setupCode,
-    drawCode,
-    globalCode,
-    setupFullCode,
-    drawFullCode,
-    preloadFullCode,
-    staticAnalysis,
-    executionOptions,
-  ) {
-    const analyzer = getP5Analyzer();
-    try {
-      return await analyzer.analyzeSetupAndDraw(
-        setupCode,
-        drawCode,
-        globalCode,
-        setupFullCode,
-        drawFullCode,
-        preloadFullCode,
-        staticAnalysis,
-        executionOptions,
-      );
-    } catch (error) {
-      return null;
-    }
   }
 
   function extractFileName(code, defaultName) {
@@ -372,6 +275,7 @@ window.codeExecutor = (function () {
         plan.aeDrawFullCode || "",
         plan.aePreloadFullCode || "",
         plan.globalVarNames || [],
+        separatedResult && separatedResult.ioRecords,
       ],
     };
   }
@@ -427,132 +331,82 @@ window.codeExecutor = (function () {
     return setupCount === 0 && drawCount === 0;
   }
 
-  function executeUserCode(code, fileName) {
-    return new Promise(async (resolve, reject) => {
-      try {
-        const compName = extractFileName(code, fileName || "New Composition");
-        code = window.codePreprocessor.stripComments(code);
+  async function executeUserCode(code, fileName, checkCurrent = window.momentumAnalysisJobs.begin()) {
+    const compName = extractFileName(code, fileName || "New Composition");
+    code = window.codePreprocessor.stripComments(code);
 
-        code = await translateFontNames(code);
-        const compiled = window.sketchCompiler.compile(code);
-        if (!compiled.ok) {
-          throw new Error(formatCompilerDiagnostics(compiled.diagnostics));
-        }
-        const runtimeRequirements = detectBitmapRequirements(compiled.code || code);
-        const forceBitmapRuntime = !!(
-          runtimeRequirements && runtimeRequirements.requiresBitmap
-        );
-        const plan = buildExecutionPlan(compiled);
+    code = await translateFontNames(code);
+    const compiled = window.sketchCompiler.compile(code);
+    if (!compiled.ok) {
+      throw new Error(formatCompilerDiagnostics(compiled.diagnostics));
+    }
+    const runtimeRequirements = detectBitmapRequirements(compiled.code || code);
+    const forceBitmapRuntime = !!(
+      runtimeRequirements && runtimeRequirements.requiresBitmap
+    );
+    const plan = buildExecutionPlan(compiled);
 
-        // Images must be loaded before runtime analysis so preload() can resolve them.
-        const loadedImagesMap = await collectAndLoadImages(
-          compiled.code || code,
-          compiled,
-        );
+    const fullResult = { dependencies: compiled.dependencies };
+    const separatedResult = forceBitmapRuntime ? null : await window.momentumAnalysisJobs.execute({
+      kind: "vector",
+      plan,
+      analysis: compiled.analysis,
+      assets: compiled.assets,
+    }, checkCurrent);
+    let loadedImagesMap = separatedResult && separatedResult.imageMetadata || {};
+    if (forceBitmapRuntime && compiled.assets.images.length) {
+      loadedImagesMap = await window.momentumAnalysisJobs.execute({ kind: "images", assets: compiled.assets }, checkCurrent);
+    }
 
-        let fullResult = null;
-        if (!forceBitmapRuntime) {
-          try {
-            fullResult = await fullAnalyzeAsync(
-              plan.analysisCode,
-              compiled.analysis || null,
-              compiled.dependencies || null,
-            );
-          } catch (e) {
-            fullResult = null;
-          }
-        } else {
-          fullResult = {
-            dependencies: compiled.dependencies || null,
-            fallback: false,
-            error: null,
-          };
-        }
+    const fontMetricsMap = await collectFontMetrics(
+      compiled.code || code,
+      compiled,
+    );
 
-        let separatedResult = null;
-        if (!forceBitmapRuntime) {
-          try {
-            separatedResult = await analyzeSeparatedAsync(
-              plan.setupCode || "",
-              plan.drawCode || "",
-              plan.globalCode || "",
-              plan.setupFullCode || "",
-              plan.drawFullCode || "",
-              plan.preloadFullCode || "",
-              compiled.analysis || null,
-            );
-          } catch (e) {
-            separatedResult = null;
-          }
-        }
-
-        const fontMetricsMap = await collectFontMetrics(
-          compiled.code || code,
-          compiled,
-        );
-
-        if (separatedResult) {
-          if (separatedResult.setupRenderLayers) {
-            separatedResult.setupRenderLayers = injectFontFamilyToLayers(
-              separatedResult.setupRenderLayers,
-              fontMetricsMap,
-              plan.setupCode || "",
-            );
-          }
-          if (separatedResult.drawRenderLayers) {
-            separatedResult.drawRenderLayers = injectFontFamilyToLayers(
-              separatedResult.drawRenderLayers,
-              fontMetricsMap,
-              plan.drawCode || "",
-            );
-          }
-        }
-
-        if (shouldSkipComposition(compiled, separatedResult, forceBitmapRuntime)) {
-          resolve("No composition created");
-          return;
-        }
-
-        const payload = makePayload(
-          plan,
-          fullResult,
-          separatedResult,
+    if (separatedResult) {
+      if (separatedResult.setupRenderLayers) {
+        separatedResult.setupRenderLayers = injectFontFamilyToLayers(
+          separatedResult.setupRenderLayers,
           fontMetricsMap,
-          loadedImagesMap,
-          compName,
+          plan.setupCode || "",
         );
-
-        loadMomentumLibrary()
-          .then(() => {
-            sendPayload(payload).then((result) => {
-              if (
-                result &&
-                result.startsWith &&
-                result.indexOf("__DEBUG__") === 0
-              ) {
-                // Ignore AE debug logs in the user-facing console.
-              }
-              if (
-                result &&
-                result.startsWith &&
-                result.startsWith(ERROR_PREFIX)
-              ) {
-                reject(result.substring(ERROR_PREFIX.length + 1));
-              } else {
-                resolve("Code executed successfully");
-              }
-            }).catch(reject);
-          })
-          .catch(reject);
-      } catch (error) {
-        reject(error);
       }
-    });
+      if (separatedResult.drawRenderLayers) {
+        separatedResult.drawRenderLayers = injectFontFamilyToLayers(
+          separatedResult.drawRenderLayers,
+          fontMetricsMap,
+          plan.drawCode || "",
+        );
+      }
+    }
+
+    if (shouldSkipComposition(compiled, separatedResult, forceBitmapRuntime)) {
+      return "No composition created";
+    }
+
+    const payload = makePayload(
+      plan,
+      fullResult,
+      separatedResult,
+      fontMetricsMap,
+      loadedImagesMap,
+      compName,
+    );
+
+    checkCurrent();
+    await loadMomentumLibrary();
+    checkCurrent();
+    const result = await sendPayload(payload);
+    if (typeof result === "string" && result.startsWith(ERROR_PREFIX)) {
+      throw new Error(result.slice(ERROR_PREFIX.length).trim());
+    }
+    return "Code executed successfully";
   }
 
   return {
-    discoverBitmapControllers:
-      bitmapControllerBootstrap.discoverBitmapControllers,
+    discoverBitmapControllers(code, compiled, checkCurrent = window.momentumAnalysisJobs.begin()) {
+      return window.momentumAnalysisJobs.execute({ kind: "bitmap", code, config: compiled.config }, checkCurrent);
+    },
     executeUserCode,
   };
 })();

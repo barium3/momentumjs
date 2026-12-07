@@ -30,6 +30,11 @@ PF_Err AllocateCodeSnapshotHandle(
   PF_ArbitraryH* outHandle
 );
 
+PF_Err AllocateCodeSnapshotHandleWithSuite(const PF_HandleSuite1* handles,
+  const CodeSnapshotValue& snapshot, PF_ArbitraryH* outHandle);
+
+PF_Err SetEventParamFromSnapshot(PF_InData* input, PF_ParamDef* parameter, PF_ArbitraryH snapshot);
+
 bool ReadCodeSnapshotHandle(
   PF_InData* in_data,
   PF_ArbitraryH handle,

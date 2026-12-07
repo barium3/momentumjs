@@ -441,7 +441,7 @@ assert.match(
 );
 assert.match(
   runtimeCore,
-  /cache=history[\s\S]*return recordedScene->second/,
+  /cache\.history\.Contains\(targetFrame\)[\s\S]*cache\.history\.Read\(targetFrame/,
   "an old Bitmap frame must reuse immutable command history without rewinding the live evaluator"
 );
 assert.doesNotMatch(
@@ -609,8 +609,8 @@ assert.match(
   "Smart Render must not reload mutable DocumentStore state after PreRender"
 );
 assert.match(effectContract, /MOMENTUM_EFFECT_OUT_FLAGS 0x06008416/);
-assert.match(effectContract, /MOMENTUM_EFFECT_OUT_FLAGS2_CPU 0x08A21401/);
-assert.match(effectContract, /MOMENTUM_EFFECT_OUT_FLAGS2_GPU 0x0AA21401/);
+assert.match(effectContract, /MOMENTUM_EFFECT_OUT_FLAGS2_CPU 0x08A21409/);
+assert.match(effectContract, /MOMENTUM_EFFECT_OUT_FLAGS2_GPU 0x0AA21409/);
 assert.match(
   effectContract,
   /#define MOMENTUM_EFFECT_OUT_FLAGS2 MOMENTUM_EFFECT_OUT_FLAGS2_GPU/,
@@ -800,9 +800,11 @@ assert.doesNotMatch(
 );
 assert.match(
   runtimeCore,
-  /struct EffectRuntimeState[\s\S]*std::recursive_mutex mutex;[\s\S]*controllerTimeline;[\s\S]*CachedSketchState sketch;[\s\S]*bitmapFramePlans;/,
-  "each isolated render runtime must own its controller timeline, JS history, and Bitmap frame plans"
+  /struct EffectRuntimeState[\s\S]*std::recursive_mutex mutex;[\s\S]*controllerTimeline;[\s\S]*CachedSketchState sketch;/,
+  "each isolated render runtime must own its controller timeline and JS history"
 );
+assert.match(momentumTypes, /struct CachedSketchState[\s\S]*FrameHistory history;/);
+assert.match(runtimeCore, /history\.CachePlan\(/);
 assert.doesNotMatch(
   runtimeCore,
   /liveControllers|hasLiveControllers|GetLiveControllerState|UpdateLiveControllerState/,
@@ -1435,8 +1437,8 @@ assert.match(
 );
 assert.match(
   effectCode,
-  /CodeBundle\.normalizeSource\(editor\.getValue\(\)\)/,
-  "the Code editor must compile and commit canonical source"
+  /source = editor\.getValue\(\)/,
+  "the Code editor must pass the editable source through without discarding whitespace"
 );
 assert.match(
   effectMain,
@@ -1469,10 +1471,10 @@ assert.match(
   "Effect Code must clear Monaco's text focus when entering or leaving the CEP panel"
 );
 const codeCursorBody =
-  effectMain.match(/PF_Err AdjustCodeControlCursor\([\s\S]*?\n\}/)?.[0] ?? "";
+  effectMain.match(/bool TrackEffectButton\([\s\S]*?\n\}/)?.[0] ?? "";
 assert.match(
   codeCursorBody,
-  /HitTestCodeControl[\s\S]*PF_Cursor_FINGER_POINTER/,
+  /if \(inside\)[\s\S]*PF_Cursor_FINGER_POINTER/,
   "the Edit Code cursor must only change inside the drawn button"
 );
 assert.match(

@@ -18,6 +18,27 @@
       markStub("duration");
     }
 
+    ["getPixels", "getProperty"].forEach(function(name) {
+      if (typeof window[name] !== "undefined") return;
+      window[name] = function() {
+        var result = { value: function() { return null; }, info: function() { return { status: "unbound" }; }, changed: function(callback) {
+          if (typeof callback !== "function") throw new TypeError("changed() requires a callback function.");
+          return this;
+        } };
+        if (name === "getProperty") {
+          result.type = function() { return null; };
+          result.isBound = function() { return false; };
+          result.valueAtTime = function(seconds) {
+            if (typeof seconds !== "number" || !isFinite(seconds)) throw new TypeError("valueAtTime() requires a finite time in seconds.");
+            return null;
+          };
+        }
+        if (name === "getPixels") { result.width = function() { return 0; }; result.height = function() { return 0; }; }
+        return result;
+      };
+      markStub(name);
+    });
+
     if (typeof window.createPoint === "undefined") {
       window.createPoint = function (defaultX, defaultY) {
         var x = defaultX === undefined ? 0 : defaultX;

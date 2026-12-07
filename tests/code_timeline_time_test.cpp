@@ -1,4 +1,5 @@
 #include "host/code/timeline.h"
+#include "controllers/getter_native_times.h"
 
 #include <iostream>
 
@@ -18,6 +19,20 @@ int main() {
   using momentum::ResolveCodeTimelineFrame;
 
   bool passed = true;
+  passed &= Require(momentum::NativeGetterReplayTimes({3072,30720},{0,1},1024,30720)
+    == std::vector<A_long>({0,1024,2048,3072}),
+    "native dependencies omitted historical frames or duplicated setup");
+  passed &= Require(momentum::NativeGetterReplayTimes({3500,30720},{0,1},1024,30720)
+    == std::vector<A_long>({0,1024,2048,3072}),
+    "native dependencies used display subframe instead of simulation time");
+  passed &= Require(momentum::NativeGetterReplayTimes({3500,30000},{1,30},1001,30000)
+    == std::vector<A_long>({1000,2001,3002}),
+    "native dependencies lost Code start or NTSC frame spacing");
+  passed &= Require(momentum::NativeGetterReplayTimes({0,30},{0,1},1,30)
+    == std::vector<A_long>({0}), "setup must have exactly one dependency");
+  passed &= Require(momentum::CodeCueTimesEqual({1,30},{1024,30720}) &&
+    !momentum::CodeCueTimesEqual({1,30},{1025,30720}),
+    "equivalent native sample times must match without matching nearby frames");
   const A_Time zero = {0, 1};
   const A_Time oneSecond = {1, 1};
 

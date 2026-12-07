@@ -148,6 +148,9 @@ window.fileSystem = (function () {
   }
 
   function writeTextFileNow(filePath, content) {
+    if (!window.fileTypes.isEditableText(window.fileEntry.getExtension(filePath))) {
+      throw createHostError("This file is read-only: " + filePath, "writeTextFile");
+    }
     const cepFileSystem = window.cep && window.cep.fs;
     if (!cepFileSystem || typeof cepFileSystem.writeFile !== "function") {
       throw createHostError(

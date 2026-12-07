@@ -34,7 +34,7 @@ window.compilerAssetValidationPass = (function () {
         return;
       }
 
-      var fullPath = resolveAssetPath(relativePath);
+      var fullPath = window.momentumPluginAsset && window.momentumPluginAsset.resolveAssetPath(relativePath);
       if (!fullPath || assetExists(fullPath)) {
         return;
       }
@@ -56,30 +56,6 @@ window.compilerAssetValidationPass = (function () {
     });
 
     return diagnostics;
-  }
-
-  function resolveAssetPath(relativePath) {
-    var userDir = getUserDirectory();
-    var normalizedPath = normalizeAssetPath(relativePath);
-    if (!userDir || !normalizedPath) {
-      return null;
-    }
-
-    return userDir + "/" + normalizedPath;
-  }
-
-  function getUserDirectory() {
-    if (!window.extensionPath) {
-      return null;
-    }
-
-    return String(window.extensionPath).replace(/[\\\/]+$/, "") + "/user";
-  }
-
-  function normalizeAssetPath(path) {
-    return String(path || "")
-      .replace(/\\/g, "/")
-      .replace(/^\/+/, "");
   }
 
   function assetExists(fullPath) {

@@ -1139,6 +1139,12 @@ functionRegistry.controllers = {
     signatures: [signature(0, 0)],
     returns: "SelectController",
   }),
+  getPixels: entry("getPixels", {
+    signatures: [signature(0, 2)], returns: "PixelGetter", runtimeModes: ["bitmap"],
+  }),
+  getProperty: entry("getProperty", {
+    signatures: [signature(0, 0), signature(3, 3)], returns: "PropertyGetter", runtimeModes: ["bitmap"],
+  }),
   createPoint: entry("createPoint", {
     signatures: [signature(0, 2)],
     returns: "PointController",
@@ -1146,6 +1152,21 @@ functionRegistry.controllers = {
 };
 
 assignObject(functionRegistry.instances, {
+  PixelGetter: {
+    value: entry("value", { signatures: [signature(0, 0, "Image")], returns: "Image", runtimeModes: ["bitmap"] }),
+    width: entry("width", { signatures: [signature(0, 0, "number")], returns: "number", runtimeModes: ["bitmap"] }),
+    height: entry("height", { signatures: [signature(0, 0, "number")], returns: "number", runtimeModes: ["bitmap"] }),
+    info: entry("info", { signatures: [signature(0, 0, "Object")], returns: "Object", runtimeModes: ["bitmap"] }),
+    changed: entry("changed", { signatures: [signature(1, 1, "PixelGetter")], returns: "PixelGetter", runtimeModes: ["bitmap"] }),
+  },
+  PropertyGetter: {
+    type: entry("type", { signatures: [signature(0, 0)], returns: "string", runtimeModes: ["bitmap"] }),
+    isBound: entry("isBound", { signatures: [signature(0, 0)], returns: "boolean", runtimeModes: ["bitmap"] }),
+    valueAtTime: entry("valueAtTime", { signatures: [signature(1, 1)], returns: "any", runtimeModes: ["bitmap"] }),
+    value: entry("value", { signatures: [signature(0, 0)], returns: "any", runtimeModes: ["bitmap"] }),
+    info: entry("info", { signatures: [signature(0, 0, "Object")], returns: "Object", runtimeModes: ["bitmap"] }),
+    changed: entry("changed", { signatures: [signature(1, 1, "PropertyGetter")], returns: "PropertyGetter", runtimeModes: ["bitmap"] }),
+  },
   SliderController: {
     changed: entry("changed", {
       signatures: [signature(1, 1, "SliderController")],

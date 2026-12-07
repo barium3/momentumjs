@@ -7,7 +7,11 @@ namespace momentum {
 const char* GetDataBootstrapScript();
 const char* GetControllerBootstrapScript();
 const char* GetIoBootstrapScript();
+JSValueRef JsMomentumNativeGetterPropertyAtTime(JSContextRef, JSObjectRef, JSObjectRef, std::size_t, const JSValueRef*, JSValueRef*);
+JSValueRef JsMomentumNativeGetterImage(JSContextRef, JSObjectRef, JSObjectRef, std::size_t, const JSValueRef[], JSValueRef*);
 bool ApplyControllerStateToRuntime(
+  PF_InData* input,
+  JsHostRuntime* runtime,
   JSContextRef ctx,
   const ControllerPoolState& state,
   bool notifyChanges,

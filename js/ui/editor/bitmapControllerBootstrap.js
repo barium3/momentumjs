@@ -3,13 +3,7 @@ window.momentumBitmapControllerBootstrap = (function () {
   const controllerCollection = window.compilerControllerCollectionPass;
   const BITMAP_CONTROLLER_CALLSITE_PREFIX = controllerCollection.callsitePrefix;
 
-  function createService(options) {
-    const {
-      absolutizeBitmapAssetCalls,
-      buildExecutionPlan,
-      getCompiler,
-    } = options;
-
+  function createService({ buildExecutionPlan, getCompiler }) {
     function getP5RuntimeFunction(p, funcName) {
       const p5Proto =
         p && p.constructor && p.constructor.prototype
@@ -594,6 +588,26 @@ window.momentumBitmapControllerBootstrap = (function () {
         };
       });
 
+      ["getPixels", "getProperty"].forEach(function(name) {
+        session.setValue(name, function() {
+          const callInfo = extractControllerBootstrapArgs(arguments);
+          pushControllerConfig(name === "getPixels" ? "pixelGetter" : "propertyGetter", callInfo, callInfo.args.length ? { sourceArgs: callInfo.args } : {});
+          const controller = {
+            value() { return null; },
+            info() { return { status: "unbound" }; },
+            changed(callback) {
+              if (typeof callback !== "function") throw new TypeError("changed() requires a callback function.");
+              return this;
+            },
+          };
+          if (name === "getPixels") {
+            controller.width = function() { return 0; };
+            controller.height = function() { return 0; };
+          }
+          return controller;
+        });
+      });
+
       // Controller discovery must never perform real asset I/O. p5 loadImage()
       // is asynchronous and can otherwise complete after this temporary runtime
       // has been destroyed, leaking a late ErrorEvent into the panel Console.
@@ -719,20 +733,12 @@ window.momentumBitmapControllerBootstrap = (function () {
       });
     }
 
-    async function runBitmapControllerBootstrap(code, compiled) {
-      const source = absolutizeBitmapAssetCalls(typeof code === "string" ? code : "");
-      const effectiveCompiled =
-        compiled && compiled.ok ? compiled : getCompiler().compile(source);
-
-      if (!effectiveCompiled || !effectiveCompiled.ok) {
-        return [];
-      }
-
-      const plan = buildExecutionPlan(effectiveCompiled);
-      const runtime = await createBitmapBootstrapRuntime(
-        plan.globalVars.width || 100,
-        plan.globalVars.height || 100,
-      );
+    async function discoverBitmapControllers(code, compiled) {
+      const source = String(code || "");
+      const resolved = compiled || getCompiler().compile(source);
+      if (!resolved.ok) throw new Error("Cannot analyze a sketch with compile errors.");
+      const config = buildExecutionPlan(resolved).globalVars;
+      const runtime = await createBitmapBootstrapRuntime(config.width || 100, config.height || 100);
       const controllerCollector = [];
       const session = createWindowBindingSession(window);
       const controllerSource = instrumentBitmapControllerCallsites(source);
@@ -764,18 +770,7 @@ window.momentumBitmapControllerBootstrap = (function () {
       }
     }
 
-    async function discoverBitmapControllers(code, compiled) {
-      try {
-        return await runBitmapControllerBootstrap(code, compiled);
-      } catch (_bootstrapError) {
-        return [];
-      }
-    }
-
-
-    return {
-      discoverBitmapControllers,
-    };
+    return { discoverBitmapControllers };
   }
 
   return { createService };

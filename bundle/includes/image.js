@@ -22,7 +22,7 @@ function getImageLib(deps) {
     "  if (!layer) return [0, 0, 0, 0];",
     "  var sx = Math.floor(x !== undefined ? x : 0) + 0.5;",
     "  var sy = Math.floor(y !== undefined ? y : 0) + 0.5;",
-    "  var c = layer.sampleImage([sx, sy], [0.5, 0.5], true, time);",
+    "  var c = layer.sampleImage([sx, sy], [0.5, 0.5], true, currentTime);",
     "  return [c[0], c[1], c[2], c[3]];",
     "}",
     "function _imageSizeValue(value, fallback) {",
@@ -304,9 +304,7 @@ function createImageFromContext(
   var src = shapeData && shapeData.src ? shapeData.src : null;
   if (!src) return;
 
-  var userDir = _getUserDirectory();
-  var filePath = userDir + "/" + src;
-  var file = new File(filePath);
+  var file = new File(shapeData.fullPath || _resolveVectorAsset(src, _getUserDirectory()));
   if (!file.exists) return;
 
   var footageItem = _getOrImportFootage(file, compFolder);
@@ -387,11 +385,22 @@ function _getUserDirectory() {
   }
 }
 
-// Reuse imported footage by absolute path when possible.
+// Existing compositions may have absolute references into an older CEP installation.
+function _resolveVectorAsset(source, userRoot) {
+  var path = String(source || "").replace(/\\/g, "/");
+  if (!/^(?:\/|[A-Za-z]:\/)/.test(path)) return userRoot + "/" + path;
+  if (new File(path).exists) return path;
+  var old = /\/Adobe\/CEP\/extensions\/momentumjs\/user\/(.+)$/i.exec(path);
+  if (userRoot && old && !/^(?:\/|[A-Za-z]:\/)/.test(old[1]) && !/(?:^|\/)\.\.(?:\/|$)/.test(old[1])) {
+    return userRoot + "/" + old[1];
+  }
+  return path;
+}
+
+// Reuse imported footage by its source file; different directories can contain identical filenames.
 function _getOrImportFootage(file, compFolder) {
   var name = file.name;
   var targetPath = String(file.fsName || "").replace(/\\/g, "/");
-  var nameMatch = null;
   for (var i = 1; i <= app.project.numItems; i++) {
     var item = app.project.item(i);
     if (!(item instanceof FootageItem) || item.name !== name) {
@@ -408,11 +417,7 @@ function _getOrImportFootage(file, compFolder) {
       }
     } catch (e) {}
 
-    if (!nameMatch) {
-      nameMatch = item;
-    }
   }
-  if (nameMatch) return nameMatch;
   try {
     var footage = app.project.importFile(new ImportOptions(file));
     if (footage && compFolder) {

@@ -25,7 +25,8 @@ Use it to quickly navigate to the documentation for each API category.
 - [Math](math.md)
   Math functions, constants, `createVector`, and Vector instance methods
 - [Controllers](controllers.md)
-  `createSlider`, `createAngle`, `createColorPicker`, `createCheckbox`, `createSelect`, `createPoint`
+  `createSlider`, `createAngle`, `createColorPicker`, `createCheckbox`, `createSelect`, `createPoint`, `getPixels`, `getProperty`
+  Bitmap getters: `PixelGetter.value`, `width`, `height`, `info`, `changed`; `PropertyGetter.value`, `valueAtTime`, `type`, `isBound`, `info`, `changed`
 
 ---
 

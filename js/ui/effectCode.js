@@ -438,7 +438,7 @@ window.effectCodeManager = (function () {
         if (!sourceHash || registry[sourceHash]) {
           return;
         }
-        const source = CodeBundle.normalizeSource(sourceEntry.source);
+        const source = String(sourceEntry.source);
         const previousEntry = previousRegistry &&
           previousRegistry[sourceHash] || null;
         if (previousEntry && previousEntry.model &&
@@ -510,7 +510,7 @@ window.effectCodeManager = (function () {
 
   function installCommittedSourceModel(sourceHash, source) {
     const nextHash = String(sourceHash || "");
-    const nextSource = CodeBundle.normalizeSource(source);
+    const nextSource = String(source);
     const currentEntry = sessionModels[activeModelHash] || null;
     if (!nextHash || !currentEntry || !context) {
       return false;
@@ -1048,7 +1048,7 @@ window.effectCodeManager = (function () {
     let source = "";
     let bundle = null;
     try {
-      source = CodeBundle.normalizeSource(editor.getValue());
+      source = editor.getValue();
       const activeEntry = sessionModels[activeModelHash] || null;
       if (activeEntry && activeEntry.model.getValue() !== source) {
         activeEntry.model.setValue(source);
@@ -1320,6 +1320,9 @@ window.effectCodeManager = (function () {
   return {
     init: init,
     isActive: function () { return active; },
+    getSourceOwner: function () {
+      return active && context ? { sessionToken: context.sessionToken, locator: context.locator } : null;
+    },
     open: activateSession,
   };
 })();

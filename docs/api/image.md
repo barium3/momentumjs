@@ -322,6 +322,13 @@ Mode: Bitmap
 
 The current canvas pixel array.
 
+On macOS, `loadPixels()` exposes an editable `Uint8ClampedArray` in RGBA order.
+Indexing, `.length`, `.slice()` and `updatePixels()` work as before; values written
+to this byte buffer are clamped to 0–255. Use `Array.from(pixels)` if a resizable
+ordinary array is needed. Windows currently retains the ordinary-array bridge.
+`Image.loadPixels()` uses the same representation. Loading creates an isolated
+snapshot: edits affect the native image only after `updatePixels()`.
+
 ### Notes
 
 - Bitmap-only.

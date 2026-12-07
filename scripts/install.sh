@@ -32,6 +32,12 @@ if [ -z "${PLUGIN_SOURCE_DIR}" ]; then
   exit 1
 fi
 
+ANALYSIS_HELPER="$(dirname "${PLUGIN_SOURCE_DIR}")/MomentumAnalysis"
+if [ ! -x "${ANALYSIS_HELPER}" ]; then
+  echo "Error: Missing executable analysis helper: ${ANALYSIS_HELPER}" >&2
+  exit 1
+fi
+
 enable_unsigned_cep_mode
 
 ensure_dir "${MEDIA_CORE_DIR}"
@@ -48,6 +54,9 @@ PLUGIN_TARGET_ABS="$(abs_dir "${PLUGIN_TARGET_DIR}" 2>/dev/null || true)"
 if [ "${EXTENSION_SOURCE_ABS}" != "${CEP_TARGET_ABS}" ]; then
   copy_runtime_extension_tree "${EXTENSION_SOURCE_DIR}" "${CEP_TARGET_DIR}"
 fi
+
+ensure_dir "${CEP_TARGET_DIR}/bin"
+cp -p "${ANALYSIS_HELPER}" "${CEP_TARGET_DIR}/bin/MomentumAnalysis"
 
 if [ "${PLUGIN_SOURCE_ABS}" != "${PLUGIN_TARGET_ABS}" ]; then
   rsync -a --delete "${PLUGIN_SOURCE_DIR}/" "${PLUGIN_TARGET_DIR}/"

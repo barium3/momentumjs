@@ -54,6 +54,19 @@ vm.runInNewContext(read("js/ui/codeBundle.js"), context, {
 });
 
 const codeBundle = context.momentumCodeBundle;
+const duplicateEntries = `
+function setup() { createCanvas(400, 400); }
+function draw() { background(220); }
+let source;
+function setup() { createCanvas(960, 540); source = getProperty(); }
+function draw() { const path = source.value(); }
+`;
+const duplicateCompiled = context.sketchCompiler.compile(duplicateEntries);
+assert.match(duplicateCompiled.output.setupCode, /getProperty/);
+assert.match(duplicateCompiled.output.drawCode, /source\.value/);
+assert.equal(context.compilerEntryPointsPass.findEntry(
+  context.compilerAst.parse('var draw = function(){return 2;}; function draw(){return 1;}', {ecmaVersion:2020}),
+  'var draw = function(){return 2;}; function draw(){return 1;}', 'draw').body, 'return 2;');
 const analyzer = context.compilerCodeCueSafety;
 assert.ok(codeBundle);
 assert.ok(analyzer);
@@ -215,10 +228,85 @@ assert.equal(vm.runInContext("draw()", expressionRuntime), 4);
 
 const normalizedBundle = bundleFor(base);
 const transportVariantBundle = bundleFor(base.replace(/\n/g, "\r\n") + "\r\n");
-assert.equal(transportVariantBundle.sourceHash, normalizedBundle.sourceHash);
+assert.notEqual(transportVariantBundle.sourceHash, normalizedBundle.sourceHash);
+assert.equal(transportVariantBundle.editorSource, base.replace(/\n/g, "\r\n") + "\r\n");
 assert.equal(
   transportVariantBundle.momentumCodeCue.semanticHash,
   normalizedBundle.momentumCodeCue.semanticHash,
 );
 
-console.log("Order-independent AST Code Cue targets: OK");
+vm.runInNewContext(read("js/plugin/asset.js"), context);
+context.extensionPath = "/current/Adobe/CEP/extensions/momentumjs";
+const assetRoot = context.extensionPath + "/user";
+const imagePath = assetRoot + "/examples/img/td_1.jpg";
+const fontPath = assetRoot + "/fonts/中文.otf";
+const existingPaths = new Set([imagePath, fontPath, "/external/photo.jpg"]);
+context.cep = { fs: { stat(path) { return { err: existingPaths.has(path) ? 0 : 3 }; } } };
+const asset = context.momentumPluginAsset;
+assert.equal(asset.resolveAssetPath("fonts/中文.otf"), fontPath);
+assert.equal(asset.resolveAssetPath("C:\\Old\\Adobe\\CEP\\extensions\\momentumjs\\user\\examples\\img\\td_1.jpg"), imagePath);
+assert.equal(asset.resolveAssetPath("/external/missing.jpg"), "/external/missing.jpg");
+assert.equal(asset.resolveAssetPath("/other/user/examples/img/td_1.jpg"), "/other/user/examples/img/td_1.jpg");
+const example = read("user/examples/04_tintedImages.js");
+const sourceBundle = bundleFor(example);
+assert.equal(sourceBundle.assetRoot, assetRoot);
+assert.equal(sourceBundle.editorSource ?? codeBundle.normalizeSource(example), example);
+assert.equal(context.sketchCompiler.compile(example.replaceAll("examples/img/td_1.jpg", imagePath)).ok, true);
+assert.equal(context.sketchCompiler.compile(example.replaceAll("examples/img/td_1.jpg", "/external/missing.jpg")).ok, false);
+assert.equal(asset.fileUrl("C:/folder with space/a#b.png"), "file:///C:/folder%20with%20space/a%23b.png");
+context.location = {origin: "https://momentum-analysis.invalid"};
+assert.equal(asset.fileUrl(assetRoot + "/图 片.png"), "https://momentum-analysis.invalid/user/%E5%9B%BE%20%E7%89%87.png");
+const canonical = codeBundle.normalizeSource(example);
+assert.equal(bundleFor(canonical).editorSource, undefined);
+// Exercise the real JSX commit transport and reopen a frozen source for each
+// destination. Only the AE effect signal and file storage are supplied here.
+for (const editTarget of ["base", "cue"]) {
+  const edited = example.replace("// loadImage(path)", "// Only the comment changed. loadImage(path)");
+  const compiledBase = context.sketchCompiler.compile(example);
+  const compiledEdit = context.sketchCompiler.compile(edited);
+  const bundle = bundleFor(edited);
+  assert.ok(codeBundle.validateCodeCueContract(sourceBundle, bundle, compiledBase, compiledEdit).ok);
+  assert.notEqual(bundle.sourceHash, sourceBundle.sourceHash);
+  assert.equal(bundle.momentumCodeCue.semanticHash, sourceBundle.momentumCodeCue.semanticHash);
+
+  const files = new Map();
+  class Entry {
+    constructor(fsName) { this.fsName = fsName; }
+    get exists() { return files.has(this.fsName); }
+  }
+  const signal = { value: 0, setValue(value) { this.value = value; } };
+  const session = {
+    target: { mode: "new-cue", timeValue: 15, timeScale: 30, sourceHash: sourceBundle.sourceHash },
+    sessionToken: "sample04", sessionFolder: new Entry("/session"), controllerHash: "none",
+    baseEntry: { sourceHash: sourceBundle.sourceHash },
+  };
+  const jsx = vm.createContext({ File: Entry, Folder: Entry, $: { global: {} } });
+  vm.runInContext(read("jsx/plugin/runtimeFiles.jsx"), jsx);
+  vm.runInContext(read("jsx/plugin/codeSnapshot.jsx"), jsx);
+  Object.assign(jsx, {
+    _momentumReadCodeEditSession: () => session,
+    _momentumResolveStoredCodeEditTarget: () => ({ effect: { property: () => signal } }),
+    _momentumResolveLiveCodeEditSession: () => session,
+    _momentumEnsureFolder: () => true,
+    _momentumGetRuntimeFolder: () => new Entry("/runtime"),
+    _momentumWriteTextFileRaw: (file, data) => { files.set(file.fsName, data); return ""; },
+    _momentumReadCodeEditorText: file => files.get(file.fsName) ?? null,
+  });
+  const ack = JSON.parse(jsx.momentumConfirmCodeSnapshot(encodeURIComponent(JSON.stringify({
+    editTarget, sessionToken: "sample04", source: edited, bundle, controllerHash: "none",
+  }))));
+  assert.equal(ack.queued, true);
+  assert.equal(ack.targetMode, editTarget === "base" ? "base" : "new-cue");
+  assert.equal(signal.value, 1);
+  assert.equal(files.get("/session/source.js"), codeBundle.normalizeSource(edited));
+  assert.ok(files.get("/session/source.js").includes('loadImage("examples/img/td_1.jpg")'));
+  const frozen = {
+    ...session,
+    baseEntry: { sourceHash: bundle.sourceHash, sourcePath: "source.js", bundlePath: "bundle.json" },
+  };
+  assert.equal(jsx._momentumReadCodeEditSources(frozen)[0].source, edited);
+  const stored = JSON.parse(files.get("/session/bundle.json"));
+  assert.equal(stored.assetRoot, assetRoot);
+  assert.equal(stored.momentumCueTimeSeconds, editTarget === "cue" ? 0.5 : undefined);
+}
+console.log("Order-independent AST Code Cue targets and sample 04 base/cue comment round trips: OK");

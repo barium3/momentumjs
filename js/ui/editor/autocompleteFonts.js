@@ -24,6 +24,10 @@ window.momentumEditorFontCompletions = (function () {
         return null;
       }
 
+      if (window.momentumEditorSourceCompletions) {
+        const ctx = window.momentumEditorSourceCompletions.context(model, position);
+        return ctx && ctx.name === "textFont" ? ctx : null;
+      }
       const line = model.getLineContent(position.lineNumber);
       const linePrefix = line.slice(0, Math.max(0, position.column - 1));
       const match = linePrefix.match(/\btextFont\s*\(([\s\S]*)$/);
@@ -210,7 +214,7 @@ window.momentumEditorFontCompletions = (function () {
     }
 
     function buildFontInsertText(context, name) {
-      return context.isString ? name : `"${name}"`;
+      return context.isString ? name.replace(/\\/g, "\\\\").replace(/"/g, '\\"') : JSON.stringify(name);
     }
 
     function collectMatchingFontFamilies(entries, query) {
@@ -276,7 +280,7 @@ window.momentumEditorFontCompletions = (function () {
         insertText: buildFontInsertText(context, group.family),
         detail: "Font family",
         documentation,
-        filterText: `${group.family} ${group.styles.join(" ")}`,
+        filterText: `${context.quoted ? JSON.stringify(group.family) : group.family} ${group.styles.join(" ")}`,
         sortText: `0_${String(group.score)}_${group.family.toLowerCase()}`,
       });
     }
@@ -298,7 +302,7 @@ window.momentumEditorFontCompletions = (function () {
           ? `PostScript: ${entry.postScriptName}`
           : "Available AE font variant",
         filterText: [
-          variantName,
+          context.quoted ? JSON.stringify(label) : variantName,
           label,
           `${group.family}-${(entry.style || "").replace(/\s+/g, "")}`,
           entry.postScriptName || "",

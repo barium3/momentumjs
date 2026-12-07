@@ -24,47 +24,18 @@ function metaStore() {
 }
 
 function normPath(path) {
-  return String(path || "")
-    .replace(/\\/g, "/")
-    .replace(/^\/+/, "");
-}
-
-function userDir() {
-  if (!window.extensionPath) {
-    return null;
-  }
-  return String(window.extensionPath).replace(/[\\\/]+$/, "") + "/user";
-}
-
-function fileUrl(fullPath) {
-  if (!fullPath) {
-    return null;
-  }
-  var normalized = String(fullPath).replace(/\\/g, "/");
-  var encoded = encodeURI(normalized);
-  if (/^[A-Za-z]:\//.test(normalized)) {
-    return "file:///" + encoded;
-  }
-  if (normalized.charAt(0) !== "/") {
-    return "file:///" + encoded;
-  }
-  return "file://" + encoded;
+  return String(path || "").replace(/\\/g, "/");
 }
 
 function resolveSource(path, metadata) {
   var relativePath = normPath(path);
-  var dir = userDir();
-  var fullPath =
-    metadata && metadata.path
-      ? metadata.path
-      : dir && relativePath
-        ? dir.replace(/\\/g, "/") + "/" + relativePath
-        : null;
+  var fullPath = metadata && metadata.path
+    ? metadata.path : window.momentumPluginAsset.resolveAssetPath(path);
 
   return {
     relativePath: relativePath,
     fullPath: fullPath,
-    resolvedUrl: fullPath ? fileUrl(fullPath) : relativePath,
+    resolvedUrl: fullPath ? window.momentumPluginAsset.fileUrl(fullPath) : relativePath,
     metadata: metadata || null,
   };
 }
@@ -187,6 +158,22 @@ function makeLoadWrapper(options) {
     });
 
     function finalizeLoadedValue(value) {
+      // Freeze the input before a user's preload callback or draw mutates it.
+      const state = ioState();
+      if (!state.records) state.records = { tables: Object.create(null), json: Object.create(null) };
+      if (options.resolveSource === resolveTable) {
+        const fileName = relativePath.split("/").pop();
+        const header = args.indexOf("header") !== -1;
+        const format = args.find(arg => arg === "csv" || arg === "ssv" || arg === "tsv") || fileName.split(".").pop();
+        const columns = value.columns.map((column, index) => header ? column : String(index));
+        const rows = value.rows.map(row => row.arr.slice());
+        state.records.tables[relativePath] = {
+          path: relativePath, fullPath: sourceInfo.fullPath, fileName, options: { header, format }, columns, rows,
+          columnCount: columns.length, rowCount: rows.length,
+        };
+      } else {
+        state.records.json[relativePath] = JSON.parse(JSON.stringify(value));
+      }
       decorateLoadedValue(value, sourceInfo);
       if (value && typeof value === "object") {
         value._momentumLoadPromise = loadPromise;

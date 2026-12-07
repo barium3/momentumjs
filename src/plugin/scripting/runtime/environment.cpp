@@ -1,4 +1,5 @@
 #include "scripting/runtime/internal.h"
+#include "scripting/runtime/asset_paths.h"
 #include "scripting/runtime/maintenance.h"
 #include "host/sequence_data.h"
 
@@ -41,9 +42,20 @@ bool ShouldWriteRenderDiagnostic(const char* eventName) {
   const std::string event = eventName ? eventName : "unknown";
   return event.find("failed") != std::string::npos ||
     event.find("error") != std::string::npos ||
+    event.find("cancelled") != std::string::npos ||
+    event == "getter-plan-wait" ||
+    event == "getter-frame-executed" ||
     event == "gpu-device-setup-complete" ||
     event == "gpu-device-setup-skipped" ||
     event == "runtime-cache-rebuild" ||
+    event == "getter-source-status" ||
+    event == "getter-ui-visibility" ||
+    event == "getter-pixel-read" ||
+    event == "getter-render-contention" ||
+    event == "getter-checkout-slow" ||
+    event == "script-call-slow" ||
+    event == "getter-plan-prepared" ||
+    event == "getter-plan-slow" ||
     event == "controller-history-dirty" ||
     event == "controller-render-superseded";
 }
@@ -551,6 +563,16 @@ void PopulateControllerConfigs(
 
     const auto type = ExtractJsonStringField(entry, "type");
     if (!type.has_value()) {
+      continue;
+    }
+
+    if (*type == "pixelGetter" || *type == "propertyGetter") {
+      RuntimeControllerSlotSpec spec;
+      if (const auto binding = ExtractJsonStringField(entry, "getterBinding")) spec.getterBinding = *binding;
+      spec.kind = *type == "pixelGetter" ? RuntimeControllerSlotKind::kPixelGetter : RuntimeControllerSlotKind::kPropertyGetter;
+      if (const auto id = ExtractJsonStringField(entry, "id")) spec.id = *id;
+      if (const auto label = ExtractJsonStringField(entry, "label")) spec.label = *label;
+      bundle->controllerSlots.push_back(spec);
       continue;
     }
 
@@ -1089,7 +1111,7 @@ std::optional<std::string> ReadTextFile(const std::string& path) {
     return std::nullopt;
   }
 
-  std::ifstream stream(path.c_str(), std::ios::in | std::ios::binary);
+  std::ifstream stream(std::filesystem::u8path(path), std::ios::in | std::ios::binary);
   if (!stream.is_open()) {
     return std::nullopt;
   }
@@ -1099,12 +1121,31 @@ std::optional<std::string> ReadTextFile(const std::string& path) {
   return buffer.str();
 }
 
+std::string ResolveAssetPath(const std::string& source) {
+  static const std::string installedRoot = []() -> std::string {
+#if defined(__APPLE__)
+    const char* home = std::getenv("HOME");
+    return home ? std::string(home) + "/Library/Application Support/Adobe/CEP/extensions/momentumjs/user" : "";
+#elif defined(_WIN32)
+    PWSTR appData = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, nullptr, &appData))) return {};
+    const auto path = std::filesystem::path(appData) / "Adobe/CEP/extensions/momentumjs/user";
+    CoTaskMemFree(appData);
+    return path.generic_u8string();
+#else
+    return {};
+#endif
+  }();
+  const std::string recordedRoot = g_activeRuntimeDocument ? g_activeRuntimeDocument->assetRoot : "";
+  return ResolveWorkspaceAssetPath(source, recordedRoot, installedRoot, GetRuntimeDirectoryPath());
+}
+
 bool FileExists(const std::string& path) {
   if (path.empty()) {
     return false;
   }
 
-  std::ifstream stream(path.c_str(), std::ios::in | std::ios::binary);
+  std::ifstream stream(std::filesystem::u8path(path), std::ios::in | std::ios::binary);
   return stream.is_open();
 }
 
@@ -1124,6 +1165,9 @@ RuntimeSketchBundle ReadRuntimeSketchBundleFromText(
   }
   if (const auto runtimeTarget = ExtractJsonStringField(bundleText, "runtimeTarget")) {
     bundle.runtimeTarget = *runtimeTarget;
+  }
+  if (const auto root = ExtractJsonStringField(bundleText, "assetRoot")) {
+    bundle.assetRoot = *root;
   }
   if (const auto sourcePath = ExtractJsonStringField(bundleText, "sourcePath")) {
     bundle.sourcePath = *sourcePath;
@@ -1175,7 +1219,7 @@ RuntimeSketchBundle ReadRuntimeSketchBundleFromText(
     recentFrameBudgetMB = ExtractNestedJsonLongField(bundleText, "cache", "recentFrameBudgetMB");
   }
   if (recentFrameBudgetMB.has_value()) {
-    const long safeMB = std::max<long>(16, std::min<long>(512, *recentFrameBudgetMB));
+    const long safeMB = std::max<long>(1, std::min<long>(512, *recentFrameBudgetMB));
     bundle.recentFrameBudgetBytes = static_cast<std::size_t>(safeMB) * 1024ULL * 1024ULL;
   }
 

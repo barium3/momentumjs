@@ -14,6 +14,16 @@ RuntimeControllerSlotKind ResolveControllerSlotKind(
   int logicalSlot
 );
 
+int GetterStreamSlotForControllerSlot(
+  const RuntimeSketchBundle& bundle,
+  int logicalSlot
+);
+
+int ControllerSlotForGetterStreamSlot(
+  const RuntimeSketchBundle& bundle,
+  int getterSlot
+);
+
 std::string DefaultControllerLabel(
   RuntimeControllerSlotKind kind,
   int logicalSlot

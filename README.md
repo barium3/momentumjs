@@ -95,6 +95,14 @@ Close After Effects and paste this block into PowerShell:
 - After installation, open the Momentum panel in After Effects from `Window > Extensions > momentum.js`
 - Before using `Bitmap` mode, enable GPU acceleration in `File > Project Settings > Video Rendering and Effects > Use > Mercury GPU Acceleration`. This is the preparation step for Bitmap GPU rendering.
 
+### Timing change for existing projects
+
+Bitmap sketches now render their first `draw()` at the start of the code
+segment, with `frameCount === 1` and `time === 0`. This also applies when
+reopening an existing project. Animations made with the previous extra first
+draw can shift by one simulation step. Code Cue keyframes keep their AE times.
+Regenerate existing Vector compositions with Run to use deterministic frame replay.
+
 ## Runtime Modes
 
 Momentum currently has two runtime modes:

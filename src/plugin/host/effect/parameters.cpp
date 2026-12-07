@@ -1,3 +1,5 @@
+#include "controllers/getter_binding.h"
+#include "host/effect/getter_ui_layout.h"
 #include "host/effect/parameters.h"
 
 #include "controllers/schema.h"
@@ -18,6 +20,10 @@
 #include <cstring>
 #include <sstream>
 
+#ifndef PF_DEF_NAME
+#define PF_DEF_NAME name
+#endif
+
 namespace momentum {
 
 namespace {
@@ -31,6 +37,15 @@ constexpr PF_ParamUIFlags kColorControlUiFlags = PF_PUI_TOPIC;
 constexpr A_short kCodeControlUiWidth = 112;
 constexpr A_short kCodeControlUiHeight = 22;
 constexpr PF_ParamUIFlags kCodeControlUiFlags = PF_PUI_CONTROL;
+constexpr A_short kGetterControlUiWidth = kCodeControlUiWidth;
+constexpr A_short kGetterControlUiHeight = kGetterRowHeight;
+
+bool HasPropertyGetterSelection(PF_InData* input, PF_ParamDef* param) {
+  CodeSnapshotValue stored;
+  GetterBinding binding;
+  return param && ReadCodeSnapshotHandle(input, param->u.arb_d.value, &stored)
+    && ParseGetterBinding(stored.sourceText, &binding) && !binding.path.empty();
+}
 constexpr A_short kRestartControlUiSize = 1;
 constexpr double kStaticSliderValidMin = -1000000.0;
 constexpr double kStaticSliderValidMax = 1000000.0;
@@ -833,10 +848,10 @@ PF_Err SyncControllerParamVisibility(
     kAEGPPFInterfaceSuiteVersion1,
     NULL
   );
-  AEFX_SuiteScoper<AEGP_EffectSuite5> effectSuite(
+  AEFX_SuiteScoper<AEGP_EffectSuite4> effectSuite(
     input,
     kAEGPEffectSuite,
-    kAEGPEffectSuiteVersion5,
+    kAEGPEffectSuiteVersion4,
     NULL
   );
   AEFX_SuiteScoper<AEGP_StreamSuite6> streamSuite(
@@ -889,6 +904,33 @@ PF_Err SyncControllerParamVisibility(
           FALSE,
           hidden ? TRUE : FALSE
         );
+        if (IsGetterParamIndex(paramIndex)) {
+          AEGP_DynStreamFlags flags = 0;
+          const A_Err readErr = dynamicStreamSuite->AEGP_GetDynamicStreamFlags(streamH, &flags);
+          const std::string visibilityDetail = "param=" + std::to_string(paramIndex) +
+            " requestedHidden=" + std::to_string(hidden) +
+            " actualHidden=" + std::to_string((flags & AEGP_DynStreamFlag_HIDDEN) != 0) +
+            " uiFlags=" + std::to_string(parameters[paramIndex]->ui_flags) +
+            " uiHeight=" + std::to_string(parameters[paramIndex]->ui_height) +
+            " setErr=" + std::to_string(suiteErr) + " readErr=" + std::to_string(readErr);
+          static std::array<std::string, kGetterSlotCount> lastVisibility;
+          const int diagnosticSlot = GetterSlotFromParamIndex(paramIndex);
+          if (diagnosticSlot >= 0 && lastVisibility[diagnosticSlot] != visibilityDetail) {
+            lastVisibility[diagnosticSlot] = visibilityDetail;
+            runtime_internal::AppendEffectUiDiagnostic(input, "getter-ui-visibility", visibilityDetail);
+          }
+          if (suiteErr || readErr || ((flags & AEGP_DynStreamFlag_HIDDEN) != 0) != hidden) {
+            runtime_internal::AppendEffectUiDiagnostic(
+              input,
+              "getter-visibility-sync-failed",
+              "param=" + std::to_string(static_cast<long>(paramIndex)) +
+                " requestedHidden=" + std::to_string(hidden ? 1 : 0) +
+                " actualHidden=" + std::to_string((flags & AEGP_DynStreamFlag_HIDDEN) ? 1 : 0) +
+                " setErr=" + std::to_string(static_cast<long>(suiteErr)) +
+                " readErr=" + std::to_string(static_cast<long>(readErr))
+            );
+          }
+        }
         (void)streamSuite->AEGP_DisposeStream(streamH);
       }
       if (suiteErr != A_Err_NONE && result == PF_Err_NONE) {
@@ -923,6 +965,12 @@ PF_Err SyncControllerParamVisibility(
       ControllerCheckboxParamIndex(slot),
       isVisible(RuntimeControllerSlotKind::kCheckbox)
     );
+    if (slot < kGetterSlotCount) {
+      hideUnless(
+        GetterParamIndex(slot),
+        ControllerSlotForGetterStreamSlot(bundle, slot) >= 0
+      );
+    }
     hideUnless(
       ControllerSelectParamIndex(slot),
       isVisible(RuntimeControllerSlotKind::kSelect)
@@ -1125,6 +1173,32 @@ PF_Err SyncControllerParamUI(
       }
     }
 
+    // The Getter's own arbitrary stream owns both the dropdown UI and
+    // AE's native stopwatch. Do not proxy it through a color parameter.
+    if (slot < kGetterSlotCount && parameters[GetterParamIndex(slot)]) {
+      PF_ParamDef definition = *parameters[GetterParamIndex(slot)];
+      const int logicalSlot = ControllerSlotForGetterStreamSlot(bundle, slot);
+      const bool visible = logicalSlot >= 0;
+      definition.ui_width = visible ? kGetterControlUiWidth : 0;
+      definition.ui_height = visible ? kGetterControlUiHeight : 0;
+      if (visible && ResolveControllerSlotKind(bundle, logicalSlot) == RuntimeControllerSlotKind::kPropertyGetter &&
+          HasPropertyGetterSelection(input, parameters[GetterParamIndex(slot)])) {
+        definition.ui_height = kBoundPropertyGetterHeight;
+      }
+      if (visible) {
+        definition.flags &= ~PF_ParamFlag_COLLAPSE_TWIRLY;
+      } else {
+        definition.flags |= PF_ParamFlag_COLLAPSE_TWIRLY;
+      }
+      CopyParamName(&definition, logicalSlot >= 0
+        ? ResolveControllerSlotLabel(bundle, logicalSlot,
+            ResolveControllerSlotKind(bundle, logicalSlot))
+        : DefaultControllerLabel(RuntimeControllerSlotKind::kPixelGetter, slot));
+      const PF_Err error = paramUtilsSuite->PF_UpdateParamUI(
+        input->effect_ref, GetterParamIndex(slot), &definition);
+      if (error) return error;
+    }
+
     PF_ParamDef* selectSource =
       parameters[ControllerSelectParamIndex(slot)];
     if (selectSource) {
@@ -1223,6 +1297,12 @@ PF_Err HandleUserChangedParam(
     return PF_Err_NONE;
   }
 
+  if (IsGetterParamIndex(changed->param_index)) {
+    RequestUnusedGetterRelayCleanup();
+    InvalidateEffectPersistentRenderCaches(runtime_internal::ResolveLiveEffectSessionId(input), "getter-source-changed");
+    return UpdateParamsUI(input, output, parameters);
+  }
+
   if (!IsControllerParamIndex(changed->param_index)) {
     return PF_Err_NONE;
   }
@@ -1305,8 +1385,14 @@ PF_Err UpdateParamsUI(
     runtime_internal::ResolveEffectRuntimeKey(input);
   const std::string appliedUiHash =
     GetEffectSessionControllerUiHash(runtimeKey);
+  std::string layoutKey = bundle.controllerHash;
+  for (int slot = 0; parameters && slot < kGetterSlotCount; ++slot) {
+    const int logical = ControllerSlotForGetterStreamSlot(bundle, slot);
+    if (logical >= 0 && ResolveControllerSlotKind(bundle, logical) == RuntimeControllerSlotKind::kPropertyGetter)
+      layoutKey += HasPropertyGetterSelection(input, parameters[GetterParamIndex(slot)]) ? ":bound" : ":empty";
+  }
   if (runtimeKey != 0 && !bundle.controllerHash.empty() &&
-      appliedUiHash == bundle.controllerHash) {
+      appliedUiHash == layoutKey) {
     return PF_Err_NONE;
   }
 
@@ -1316,7 +1402,7 @@ PF_Err UpdateParamsUI(
       !bundle.controllerHash.empty()) {
     SetEffectSessionControllerUiHash(
       runtimeKey,
-      bundle.controllerHash
+      layoutKey
     );
   }
   return error;
@@ -1458,6 +1544,17 @@ PF_Err SyncControllerParamValuesFromBundle(
           parameter->u.td.y_value = DoubleToFixed(point.y);
           parameter->uu.change_flags |=
             PF_ChangeFlag_CHANGED_VALUE;
+        }
+        break;
+      }
+      case RuntimeControllerSlotKind::kPixelGetter:
+      case RuntimeControllerSlotKind::kPropertyGetter: {
+        const auto* spec = FindControllerSlotSpec(bundle, slot);
+        const int getterSlot = GetterStreamSlotForControllerSlot(bundle, slot);
+        if (spec && getterSlot >= 0 && !spec->getterBinding.empty()) {
+          const PF_Err error = InitializeGetterBinding(input, output, getterSlot,
+            kind == RuntimeControllerSlotKind::kPixelGetter, spec->getterBinding);
+          if (error != PF_Err_NONE) return error;
         }
         break;
       }
@@ -1673,6 +1770,22 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data) {
       0,
       ControllerAngleUiParamDiskId(slot)
     );
+
+    PF_ArbitraryH binding = nullptr;
+    error = AllocateCodeSnapshotHandle(in_data, CodeSnapshotValue(), &binding);
+    if (error != PF_Err_NONE || !binding) {
+      return error != PF_Err_NONE ? error : PF_Err_OUT_OF_MEMORY;
+    }
+    AEFX_CLR_STRUCT(def);
+    // Keep AE's native title and stopwatch. The picker occupies a separate
+    // control row, like Edit Code; inactive getter controls are collapsed and
+    // resized to zero before their streams are hidden during UI sync.
+    PF_ADD_ARBITRARY2(
+      "Source", kGetterControlUiWidth, kGetterControlUiHeight,
+      PF_ParamFlag_SUPERVISE | PF_ParamFlag_START_COLLAPSED,
+      PF_PUI_CONTROL,
+      binding, GetterParamDiskId(slot), GetterArbitraryRefcon()
+    );
   }
 
   AEFX_CLR_STRUCT(def);
@@ -1710,6 +1823,20 @@ PF_Err ParamsSetup(PF_InData* in_data, PF_OutData* out_data) {
     CodeSnapshotArbitraryRefcon()
   );
 
+  // Retain the short-lived panel's disk ID only for projects saved with that
+  // build. It has no data, UI or events and must never replace native controls.
+  AEFX_CLR_STRUCT(def);
+  def.ui_flags = PF_PUI_INVISIBLE | PF_PUI_NO_ECW_UI;
+  PF_ADD_NULL("", kRetiredControllerPanelParamDiskId);
+
+  // Native source dependencies are implementation details; getter UI remains
+  // on its existing arbitrary stream, including its saved disk ID/stopwatch.
+  for (int slot = 0; slot < kGetterSlotCount; ++slot) {
+    AEFX_CLR_STRUCT(def);
+    def.ui_flags = PF_PUI_INVISIBLE | PF_PUI_NO_ECW_UI;
+    def.flags = PF_ParamFlag_CANNOT_TIME_VARY;
+    PF_ADD_LAYER("Native pixel source", PF_LayerDefault_NONE, NativeGetterParamDiskId(slot));
+  }
   out_data->out_flags =
     static_cast<PF_OutFlags>(MOMENTUM_EFFECT_OUT_FLAGS);
   out_data->out_flags2 =

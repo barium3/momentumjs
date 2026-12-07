@@ -1,6 +1,7 @@
 #pragma once
 
 #include "host/ae_sdk.h"
+#include "AE_EffectUI.h"
 
 #include <cmath>
 
@@ -77,6 +78,10 @@ inline double ComposeAngleDegrees(
 }
 
 PF_Err RegisterCustomUI(PF_InData* input);
+
+bool TrackEffectButton(PF_InData* input, PF_EventExtra* event, const DRAWBOT_RectF32& button);
+PF_Err DrawEffectButton(PF_InData* input, PF_EventExtra* event,
+                        const DRAWBOT_RectF32& button, const char* label);
 
 PF_Err HandleCustomEffectUIEvent(
   PF_InData* input,

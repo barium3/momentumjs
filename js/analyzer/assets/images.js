@@ -4,7 +4,6 @@ class ImageAnalyzer {
   constructor() {
     this.imageCache = {};
     this.isLoaded = false;
-    this.userDirectory = null;
   }
 
   collectImagesFromCode(code) {
@@ -62,44 +61,6 @@ class ImageAnalyzer {
     return images;
   }
 
-  async _getUserDirectory() {
-    if (this.userDirectory) {
-      return this.userDirectory;
-    }
-
-    return new Promise((resolve) => {
-      if (window.extensionPath) {
-        this.userDirectory = window.extensionPath + "/user";
-        resolve(this.userDirectory);
-        return;
-      }
-
-      resolve(null);
-    });
-  }
-
-  _normalizeRelativePath(relativePath) {
-    return String(relativePath || "").replace(/\\/g, "/").replace(/^\/+/, "");
-  }
-
-  _joinUserPath(userDir, relativePath) {
-    const base = String(userDir || "").replace(/[\\/]+$/, "");
-    const rel = this._normalizeRelativePath(relativePath);
-    return base + "/" + rel;
-  }
-
-  _toFileUrl(fullPath) {
-    const normalized = String(fullPath || "").replace(/\\/g, "/");
-    const encoded = encodeURI(normalized);
-    if (/^[A-Za-z]:\//.test(normalized)) {
-      return "file:///" + encoded;
-    }
-    if (normalized.charAt(0) !== "/") {
-      return "file:///" + encoded;
-    }
-    return "file://" + encoded;
-  }
-
   _loadImageInfoFromFrontend(relativePath, fullPath) {
     return new Promise((resolve) => {
       const img = new Image();
@@ -129,21 +90,16 @@ class ImageAnalyzer {
         });
       };
 
-      img.src = this._toFileUrl(fullPath);
+      img.src = window.momentumPluginAsset.fileUrl(fullPath);
     });
   }
 
   async loadImagesFromFrontend(imagePaths) {
-    const userDir = await this._getUserDirectory();
-    if (!userDir) {
-      return {};
-    }
-
     const results = {};
     const uncachedPaths = [];
 
     for (const relativePath of imagePaths) {
-      const normalizedPath = this._normalizeRelativePath(relativePath);
+      const normalizedPath = String(relativePath || "").replace(/\\/g, "/");
       if (this.imageCache[normalizedPath]) {
         results[normalizedPath] = this.imageCache[normalizedPath];
         continue;
@@ -151,7 +107,7 @@ class ImageAnalyzer {
 
       uncachedPaths.push({
         rel: normalizedPath,
-        full: this._joinUserPath(userDir, normalizedPath),
+        full: window.momentumPluginAsset.resolveAssetPath(normalizedPath),
       });
     }
 

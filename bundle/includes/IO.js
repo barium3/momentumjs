@@ -8,7 +8,7 @@ function getIOLib(deps) {
     "var _momentumTableData = _td || {};",
     "var _momentumJSONData = _jd || {};",
     "function _normalizeIOPath(path) {",
-    "  return String(path || '').replace(/\\\\/g, '/').replace(/^\\/+/, '');",
+    "  return String(path || '').replace(/\\\\/g, '/');",
     "}",
     "function _rows(rows) {",
     "  return rows && rows.length ? rows : [];",
@@ -298,9 +298,7 @@ function _trim(str) {
 }
 
 function _rel(path) {
-  return String(path || "")
-    .replace(/\\/g, "/")
-    .replace(/^\/+/, "");
+  return String(path || "").replace(/\\/g, "/");
 }
 
 function _parseLoadTableCallArgs(argString) {
@@ -392,9 +390,9 @@ function _parseDelimitedTableText(text, delimiter, hasHeader) {
   };
 }
 
-function collectTableDataFromCode(code) {
+function collectTableDataFromCode(code, loadedTables) {
   var requests = _collectTableRequestsFromCode(code);
-  var tableData = {};
+  var tableData = loadedTables || {};
   var userDir = _getUserDirectory ? _getUserDirectory() : null;
 
   if (!userDir) return tableData;
@@ -402,8 +400,9 @@ function collectTableDataFromCode(code) {
   for (var relativePath in requests) {
     if (!requests.hasOwnProperty(relativePath)) continue;
 
+    if (Object.prototype.hasOwnProperty.call(tableData, relativePath)) continue;
     var request = requests[relativePath];
-    var fullPath = userDir + "/" + relativePath;
+    var fullPath = _resolveVectorAsset(relativePath, userDir);
     var file = new File(fullPath);
     var text = _read(file);
     if (text === null) continue;
@@ -451,25 +450,22 @@ function _parseJSONText(text) {
   try {
     return JSON.parse(source);
   } catch (e) {
-    try {
-      return eval("(" + source + ")");
-    } catch (e2) {
-      return null;
-    }
+    return null;
   }
 }
 
-function collectJSONDataFromCode(code) {
+function collectJSONDataFromCode(code, loadedJSON) {
   var requests = _collectJSONRequestsFromCode(code);
-  var jsonData = {};
+  var jsonData = loadedJSON || {};
   var userDir = _getUserDirectory ? _getUserDirectory() : null;
 
   if (!userDir) return jsonData;
 
   for (var relativePath in requests) {
     if (!requests.hasOwnProperty(relativePath)) continue;
+    if (Object.prototype.hasOwnProperty.call(jsonData, relativePath)) continue;
 
-    var fullPath = userDir + "/" + relativePath;
+    var fullPath = _resolveVectorAsset(relativePath, userDir);
     var file = new File(fullPath);
     var text = _read(file);
     if (text === null) continue;

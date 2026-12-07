@@ -1,5 +1,8 @@
 #pragma once
 
+#include <memory>
+#include "scripting/runtime/bitmap_plan_lock.h"
+
 #include <functional>
 #include <optional>
 
@@ -25,6 +28,10 @@ bool PrepareEffectRuntimeDocument(
   const RuntimeSketchBundle* documentOverride,
   std::string* errorMessage
 );
+
+// Reuse immutable getter metadata already captured for this render invocation.
+bool CopyInvocationPixelGetterTimeline(std::uintptr_t invocationKey, int pixelSlot,
+  std::vector<std::shared_ptr<const GetterSample>>* samples);
 
 bool CaptureEffectControllerTimeline(
   PF_InData* in_data,
@@ -59,7 +66,8 @@ bool BuildBitmapFramePlanAtCurrentTime(
   std::uintptr_t renderCacheKey,
   PF_LayerDef* output,
   bitmap::BitmapFramePlan* outPlan,
-  std::string* errorMessage
+  std::string* errorMessage,
+  BitmapPlanningPhase phase = BitmapPlanningPhase::kRender
 );
 
 // Builds the same self-contained frame/draw plan used by Metal. Both backends

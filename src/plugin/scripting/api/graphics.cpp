@@ -154,7 +154,7 @@ void RestoreGraphicsSurfaceState(JsHostRuntime* runtime, const GraphicsSurfaceSt
 
   static_cast<RuntimeStyleState&>(*runtime) = state;
   runtime->angleMode = state.angleMode;
-  runtime->nextImageId = state.nextImageId;
+  runtime->nextImageId = std::max(runtime->nextImageId, state.nextImageId);
   runtime->canvasImageId = state.canvasImageId;
   runtime->sceneVersion = state.sceneVersion;
   runtime->canvasImageSceneVersion = state.canvasImageSceneVersion;
@@ -223,9 +223,6 @@ RuntimeImageAsset* SnapshotActiveRuntimeToCanvasImage() {
   ClearImagePixels(&asset);
   asset.sceneBacked = true;
   asset.sceneSource = std::make_shared<ScenePayload>(g_activeRuntime->scene);
-  if (asset.sceneSource) {
-    asset.sceneSource->imageAssets.erase(imageId);
-  }
 
   g_activeRuntime->imageAssets[imageId] = asset;
   g_activeRuntime->canvasImageSceneVersion = g_activeRuntime->sceneVersion;
@@ -273,7 +270,7 @@ void ReplaceActiveSceneWithImageAsset(const RuntimeImageAsset& asset) {
 
   SceneCommand command;
   command.type = "image";
-  command.imageId = asset.id;
+  command.imageId = CaptureSceneImage(g_activeRuntime->scene, asset, g_activeRuntime->nextImageId);
   command.x = {"pixels", 0.0};
   command.y = {"pixels", 0.0};
   command.width = {"pixels", static_cast<double>(asset.width)};
@@ -281,7 +278,6 @@ void ReplaceActiveSceneWithImageAsset(const RuntimeImageAsset& asset) {
   command.imageHasSourceRect = false;
   command.imageHasTint = false;
   command.blendMode = BLEND_MODE_BLEND;
-  g_activeRuntime->scene.imageAssets[asset.id] = asset;
   AppendSceneCommand(g_activeRuntime, command);
   g_activeRuntime->canvasImageId = asset.id;
   g_activeRuntime->canvasImageSceneVersion = g_activeRuntime->sceneVersion;
@@ -494,7 +490,6 @@ JSValueRef JsMomentumNativeExitGraphics(
   outputAsset.pixelDensity = std::max(1.0, updatedSurface.pixelDensity);
   if (outputAsset.sceneBacked && outputAsset.sceneSource) {
     ClearImagePixels(&outputAsset);
-    outputAsset.sceneSource->imageAssets.erase(outputImageId);
   } else {
     outputAsset.sceneBacked = false;
     outputAsset.sceneSource.reset();

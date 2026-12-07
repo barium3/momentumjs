@@ -1,4 +1,5 @@
 #include "rendering/software/text.h"
+#include "rendering/software/font_fallback.h"
 #include "rendering/software/rasterizer.h"
 
 #include <algorithm>
@@ -421,7 +422,68 @@ std::vector<std::string> TokenizeForWrap(const std::string& line, const std::str
   return tokens;
 }
 
+// Faces live as long as the layout, including all raster/outline consumers.
+struct LayoutFonts {
+  std::vector<std::shared_ptr<FaceHandle>> faces;
+  std::unordered_map<std::string, unsigned int> clusters;
+  std::unordered_map<std::string, unsigned int> loaded;
+  std::string family, postscript;
+  double size = 12;
+  bool bold = false, italic = false;
+
+  unsigned int Substitute(const std::string& cluster) {
+    const auto cached = clusters.find(cluster);
+    if (cached != clusters.end()) return cached->second;
+    static std::unordered_map<std::string, std::vector<SystemFallbackFont>> cache;
+    const std::string key = family + '\n' + postscript + (bold ? "B" : "N") + (italic ? "I" : "N") + '\n' + cluster;
+    auto found = cache.find(key);
+    if (found == cache.end()) {
+      if (cache.size() >= 4096) cache.clear();
+      found = cache.emplace(key, ResolveSystemFallbackFonts(family, postscript, cluster, bold, italic)).first;
+    }
+    unsigned int slot = 0;
+    for (const auto& descriptor : found->second) {
+      if (descriptor.path.empty()) continue;
+      const std::string faceKey = descriptor.path + ':' + descriptor.postscript + ':' +
+        std::to_string(descriptor.faceIndex) + ':' + std::to_string(descriptor.scale);
+      const auto existing = loaded.find(faceKey);
+      if (existing != loaded.end()) slot = existing->second;
+      else {
+        auto face = std::make_shared<FaceHandle>();
+        FT_Library library = GetFontManager().library;
+        if (FT_New_Face(library, descriptor.path.c_str(), descriptor.faceIndex, &face->face) == 0) {
+          // A CoreText URL can refer to a collection. Resolve the exact face,
+          // rather than guessing the first language/style in that collection.
+          if (!descriptor.postscript.empty()) {
+            const long count = face->face->num_faces;
+            for (long i = 0; i < count; ++i) {
+              const char* ps = FT_Get_Postscript_Name(face->face);
+              if (ps && descriptor.postscript == ps) break;
+              FT_Done_Face(face->face); face->face = nullptr;
+              if (i + 1 == count || FT_New_Face(library, descriptor.path.c_str(), i + 1, &face->face)) break;
+            }
+          }
+          if (face->face && FT_Set_Pixel_Sizes(face->face, 0,
+              static_cast<unsigned int>(std::max(1.0, std::round(size * descriptor.scale)))) == 0) {
+            face->hbFont = hb_ft_font_create_referenced(face->face);
+            if (face->hbFont) {
+              hb_ft_font_set_funcs(face->hbFont);
+              slot = static_cast<unsigned int>(faces.size()); faces.push_back(face);
+            }
+          }
+        }
+        loaded.emplace(faceKey, slot);
+      }
+      if (slot) break;
+    }
+    clusters.emplace(cluster, slot);
+    return slot;
+  }
+};
+
 struct ShapedGlyph {
+  FT_Face face = nullptr;
+  unsigned int faceSlot = 0;
   FT_UInt glyphIndex = 0;
   double x = 0.0;
   double xAdvance = 0.0;
@@ -430,46 +492,63 @@ struct ShapedGlyph {
 };
 
 bool ShapeTextLine(
-  hb_font_t* hbFont,
-  const std::string& text,
-  std::vector<ShapedGlyph>* outGlyphs,
-  double* outWidth
+  LayoutFonts* fonts, const std::string& text,
+  std::vector<ShapedGlyph>* outGlyphs, double* outWidth
 ) {
-  if (!hbFont || !outGlyphs || !outWidth) {
-    return false;
+  if (!fonts || fonts->faces.empty() || !outGlyphs || !outWidth) return false;
+  outGlyphs->clear(); *outWidth = 0;
+  hb_buffer_t* base = hb_buffer_create();
+  hb_buffer_add_utf8(base, text.data(), static_cast<int>(text.size()), 0, static_cast<int>(text.size()));
+  hb_buffer_guess_segment_properties(base);
+  hb_segment_properties_t properties{}; hb_buffer_get_segment_properties(base, &properties);
+  hb_shape(fonts->faces[0]->hbFont, base, nullptr, 0);
+  unsigned int count = 0;
+  auto* info = hb_buffer_get_glyph_infos(base, &count);
+  bool missing = false;
+  std::vector<unsigned int> boundaries{static_cast<unsigned int>(text.size())};
+  for (unsigned int i = 0; i < count; ++i) {
+    missing |= info[i].codepoint == 0;
+    boundaries.push_back(info[i].cluster);
   }
-
-  outGlyphs->clear();
-  *outWidth = 0.0;
-
-  hb_buffer_t* buffer = hb_buffer_create();
-  if (!buffer) {
-    return false;
+  auto append = [&](hb_buffer_t* buffer, unsigned int slot) {
+    unsigned int n = 0;
+    auto* glyphs = hb_buffer_get_glyph_infos(buffer, &n);
+    auto* positions = hb_buffer_get_glyph_positions(buffer, &n);
+    for (unsigned int i = 0; i < n; ++i) {
+      ShapedGlyph glyph;
+      glyph.face = fonts->faces[slot]->face; glyph.faceSlot = slot;
+      glyph.glyphIndex = glyphs[i].codepoint; glyph.x = *outWidth;
+      glyph.xAdvance = positions[i].x_advance / 64.0;
+      glyph.xOffset = positions[i].x_offset / 64.0; glyph.yOffset = positions[i].y_offset / 64.0;
+      outGlyphs->push_back(glyph); *outWidth += glyph.xAdvance;
+    }
+  };
+  if (!missing) { append(base, 0); hb_buffer_destroy(base); return true; }
+  std::sort(boundaries.begin(), boundaries.end());
+  boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
+  std::unordered_map<unsigned int, unsigned int> replacements;
+  for (unsigned int i = 0; i < count; ++i) {
+    if (info[i].codepoint || replacements.count(info[i].cluster)) continue;
+    const auto end = std::upper_bound(boundaries.begin(), boundaries.end(), info[i].cluster);
+    if (end != boundaries.end()) replacements[info[i].cluster] = fonts->Substitute(text.substr(info[i].cluster, *end - info[i].cluster));
   }
-
-  hb_buffer_add_utf8(buffer, text.c_str(), static_cast<int>(text.size()), 0, static_cast<int>(text.size()));
-  hb_buffer_guess_segment_properties(buffer);
-  hb_shape(hbFont, buffer, NULL, 0);
-
-  unsigned int glyphCount = 0;
-  hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(buffer, &glyphCount);
-  hb_glyph_position_t* positions = hb_buffer_get_glyph_positions(buffer, &glyphCount);
-
-  double penX = 0.0;
-  outGlyphs->reserve(glyphCount);
-  for (unsigned int i = 0; i < glyphCount; ++i) {
-    ShapedGlyph glyph;
-    glyph.glyphIndex = infos[i].codepoint;
-    glyph.x = penX;
-    glyph.xAdvance = static_cast<double>(positions[i].x_advance) / 64.0;
-    glyph.xOffset = static_cast<double>(positions[i].x_offset) / 64.0;
-    glyph.yOffset = static_cast<double>(positions[i].y_offset) / 64.0;
-    outGlyphs->push_back(glyph);
-    penX += glyph.xAdvance;
+  struct Run { unsigned int start, end, slot; };
+  std::vector<Run> runs;
+  for (std::size_t i = 0; i + 1 < boundaries.size(); ++i) {
+    const unsigned int slot = replacements.count(boundaries[i]) ? replacements[boundaries[i]] : 0;
+    if (!runs.empty() && runs.back().slot == slot) runs.back().end = boundaries[i + 1];
+    else runs.push_back({boundaries[i], boundaries[i + 1], slot});
   }
-
-  *outWidth = penX;
-  hb_buffer_destroy(buffer);
+  if (HB_DIRECTION_IS_BACKWARD(properties.direction)) std::reverse(runs.begin(), runs.end());
+  for (const auto& run : runs) {
+    hb_buffer_t* buffer = hb_buffer_create();
+    // Full text is supplied as context, preserving joining at font boundaries.
+    hb_buffer_add_utf8(buffer, text.data(), static_cast<int>(text.size()), run.start, run.end - run.start);
+    hb_buffer_set_segment_properties(buffer, &properties);
+    hb_shape(fonts->faces[run.slot]->hbFont, buffer, nullptr, 0);
+    append(buffer, run.slot); hb_buffer_destroy(buffer);
+  }
+  hb_buffer_destroy(base);
   return true;
 }
 
@@ -501,7 +580,7 @@ std::string TrimLeadingSpaces(const std::string& text) {
 }
 
 std::vector<std::string> WrapLine(
-  hb_font_t* hbFont,
+  LayoutFonts* fonts,
   const std::string& line,
   const std::string& wrapMode,
   double maxWidth
@@ -519,7 +598,7 @@ std::vector<std::string> WrapLine(
     const std::string& token = tokens[i];
     double tokenWidth = 0.0;
     std::vector<ShapedGlyph> tokenGlyphs;
-    ShapeTextLine(hbFont, token, &tokenGlyphs, &tokenWidth);
+    ShapeTextLine(fonts, token, &tokenGlyphs, &tokenWidth);
     const bool whitespace = token == " " || token == "\t";
 
     if (!current.empty() && currentWidth + tokenWidth > maxWidth) {
@@ -559,6 +638,7 @@ struct LayoutLine {
 };
 
 struct TextLayout {
+  LayoutFonts fonts;
   std::vector<LayoutLine> lines;
   TextLayoutMetrics metrics;
 };
@@ -588,40 +668,43 @@ bool BuildTextLayout(const SceneCommand& command, TextLayout* outLayout) {
     return true;
   }
 
-  FaceHandle faceHandle;
-  if (!LoadFace(
-        command.fontName,
-        command.fontPath,
-        command.fontSourceKind,
-        command.textStyle,
-        command.textSize,
-        true,
-        &faceHandle)) {
-    return false;
-  }
-
-  const double ascent = static_cast<double>(faceHandle.face->size->metrics.ascender) / 64.0;
-  const double descent = std::fabs(static_cast<double>(faceHandle.face->size->metrics.descender) / 64.0);
+  outLayout->fonts = LayoutFonts{};
+  auto primary = std::make_shared<FaceHandle>();
+  if (!LoadFace(command.fontName, command.fontPath, command.fontSourceKind,
+      command.textStyle, command.textSize, true, primary.get())) return false;
+  auto& fonts = outLayout->fonts;
+  fonts.faces.push_back(primary);
+  fonts.family = primary->face->family_name ? primary->face->family_name : command.fontName;
+  const char* ps = FT_Get_Postscript_Name(primary->face);
+  fonts.postscript = ps ? ps : ""; fonts.size = command.textSize;
+  fonts.bold = (primary->face->style_flags & FT_STYLE_FLAG_BOLD) != 0;
+  fonts.italic = (primary->face->style_flags & FT_STYLE_FLAG_ITALIC) != 0;
+  double ascent = static_cast<double>(primary->face->size->metrics.ascender) / 64.0;
+  double descent = std::fabs(static_cast<double>(primary->face->size->metrics.descender) / 64.0);
   const double leading = command.textLeading > 0.0 ? command.textLeading : (command.textSize * 1.2);
 
   std::vector<std::string> allLines;
   const std::vector<std::string> paragraphs = SplitLines(command.text);
   for (std::size_t i = 0; i < paragraphs.size(); ++i) {
     const std::vector<std::string> wrapped = command.textHasWidth
-      ? WrapLine(faceHandle.hbFont, paragraphs[i], command.textWrap, boxWidth)
+      ? WrapLine(&fonts, paragraphs[i], command.textWrap, boxWidth)
       : std::vector<std::string>(1, paragraphs[i]);
     allLines.insert(allLines.end(), wrapped.begin(), wrapped.end());
   }
 
-  outLayout->metrics.ascent = ascent;
-  outLayout->metrics.descent = descent;
-
   for (std::size_t i = 0; i < allLines.size(); ++i) {
     LayoutLine line;
     line.text = allLines[i];
-    ShapeTextLine(faceHandle.hbFont, line.text, &line.glyphs, &line.width);
+    ShapeTextLine(&fonts, line.text, &line.glyphs, &line.width);
     outLayout->lines.push_back(line);
   }
+
+  for (const auto& face : fonts.faces) {
+    ascent = std::max(ascent, face->face->size->metrics.ascender / 64.0);
+    descent = std::max(descent, std::fabs(face->face->size->metrics.descender / 64.0));
+  }
+  outLayout->metrics.ascent = ascent;
+  outLayout->metrics.descent = descent;
 
   if (command.textHasHeight && leading > 0.0) {
     int maxLines = 0;
@@ -777,6 +860,7 @@ bool RasterizeGlyphRun(
 
   for (std::size_t i = 0; i < line.glyphs.size(); ++i) {
     const ShapedGlyph& shaped = line.glyphs[i];
+    face = shaped.face;
     if (FT_Load_Glyph(face, shaped.glyphIndex, FT_LOAD_DEFAULT) != 0) {
       continue;
     }
@@ -900,17 +984,6 @@ bool RasterizeTextCommand(const SceneCommand& command, RasterizedText* outRaster
     return false;
   }
 
-  FaceHandle faceHandle;
-  if (!LoadFace(
-        command.fontName,
-        command.fontPath,
-        command.fontSourceKind,
-        command.textStyle,
-        command.textSize,
-        true,
-        &faceHandle)) {
-    return false;
-  }
 
   double minX = 1e9;
   double minY = 1e9;
@@ -921,7 +994,7 @@ bool RasterizeTextCommand(const SceneCommand& command, RasterizedText* outRaster
     const LayoutLine& line = layout.lines[i];
     for (std::size_t g = 0; g < line.glyphs.size(); ++g) {
       const ShapedGlyph& shaped = line.glyphs[g];
-      if (FT_Load_Glyph(faceHandle.face, shaped.glyphIndex, FT_LOAD_DEFAULT) != 0) {
+      if (FT_Load_Glyph(shaped.face, shaped.glyphIndex, FT_LOAD_DEFAULT) != 0) {
         continue;
       }
 
@@ -941,7 +1014,7 @@ bool RasterizeTextCommand(const SceneCommand& command, RasterizedText* outRaster
 
       if (command.hasFill) {
         FT_Glyph fillGlyph = NULL;
-        if (FT_Get_Glyph(faceHandle.face->glyph, &fillGlyph) == 0 && fillGlyph) {
+        if (FT_Get_Glyph(shaped.face->glyph, &fillGlyph) == 0 && fillGlyph) {
           FT_Glyph_Transform(fillGlyph, &ftMatrix, &ftDelta);
           if (FT_Glyph_To_Bitmap(&fillGlyph, FT_RENDER_MODE_NORMAL, NULL, 1) == 0) {
             FT_BitmapGlyph bitmapGlyph = reinterpret_cast<FT_BitmapGlyph>(fillGlyph);
@@ -962,7 +1035,7 @@ bool RasterizeTextCommand(const SceneCommand& command, RasterizedText* outRaster
 
       if (command.hasStroke) {
         FT_Stroker stroker = NULL;
-        if (FT_Stroker_New(faceHandle.face->glyph->library, &stroker) == 0) {
+        if (FT_Stroker_New(shaped.face->glyph->library, &stroker) == 0) {
           FT_Stroker_Set(
             stroker,
             static_cast<FT_Fixed>(std::max(1.0, command.strokeWeight) * 32.0),
@@ -971,7 +1044,7 @@ bool RasterizeTextCommand(const SceneCommand& command, RasterizedText* outRaster
             0
           );
           FT_Glyph strokeGlyph = NULL;
-          if (FT_Get_Glyph(faceHandle.face->glyph, &strokeGlyph) == 0 && strokeGlyph) {
+          if (FT_Get_Glyph(shaped.face->glyph, &strokeGlyph) == 0 && strokeGlyph) {
             FT_Glyph_Transform(strokeGlyph, &ftMatrix, &ftDelta);
             if (FT_Glyph_StrokeBorder(&strokeGlyph, stroker, 0, 1) == 0 &&
                 FT_Glyph_To_Bitmap(&strokeGlyph, FT_RENDER_MODE_NORMAL, NULL, 1) == 0) {
@@ -1018,7 +1091,7 @@ bool RasterizeTextCommand(const SceneCommand& command, RasterizedText* outRaster
 
   for (std::size_t i = 0; i < layout.lines.size(); ++i) {
     if (!RasterizeGlyphRun(
-          faceHandle.face,
+          layout.fonts.faces[0]->face,
           layout.lines[i],
           command.transform,
           command.hasFill,
@@ -1102,8 +1175,8 @@ bool BuildGlyphAtlasImageAsset(
   return true;
 }
 
-std::uint64_t MakeGlyphAtlasRecordKey(FT_UInt glyphIndex, bool stroke) {
-  return (static_cast<std::uint64_t>(glyphIndex) << 1) | static_cast<std::uint64_t>(stroke ? 1 : 0);
+std::uint64_t MakeGlyphAtlasRecordKey(const ShapedGlyph& glyph, bool stroke) {
+  return ((static_cast<std::uint64_t>(glyph.faceSlot) << 33) | (static_cast<std::uint64_t>(glyph.glyphIndex) << 1)) | static_cast<std::uint64_t>(stroke ? 1 : 0);
 }
 
 bool RasterizeSingleGlyphBitmap(
@@ -1320,30 +1393,19 @@ bool BuildGlyphAtlasTextCommand(
   }
   outRender->metrics = layout.metrics;
 
-  FaceHandle faceHandle;
-  if (!LoadFace(
-        command.fontName,
-        command.fontPath,
-        command.fontSourceKind,
-        command.textStyle,
-        command.textSize,
-        true,
-        &faceHandle)) {
-    return false;
-  }
 
   std::unordered_map<std::uint64_t, GlyphAtlasBitmapRecord> fillRecords;
   std::unordered_map<std::uint64_t, GlyphAtlasBitmapRecord> strokeRecords;
 
-  auto ensureRecord = [&](FT_UInt glyphIndex, bool stroke) -> GlyphAtlasBitmapRecord* {
+  auto ensureRecord = [&](const ShapedGlyph& glyph, bool stroke) -> GlyphAtlasBitmapRecord* {
     auto& records = stroke ? strokeRecords : fillRecords;
-    const std::uint64_t key = MakeGlyphAtlasRecordKey(glyphIndex, stroke);
+    const std::uint64_t key = MakeGlyphAtlasRecordKey(glyph, stroke);
     auto it = records.find(key);
     if (it != records.end()) {
       return &it->second;
     }
     GlyphAtlasBitmapRecord record;
-    if (!RasterizeSingleGlyphBitmap(faceHandle.face, glyphIndex, stroke, command.strokeWeight, &record)) {
+    if (!RasterizeSingleGlyphBitmap(glyph.face, glyph.glyphIndex, stroke, command.strokeWeight, &record)) {
       return nullptr;
     }
     auto inserted = records.emplace(key, std::move(record));
@@ -1354,10 +1416,10 @@ bool BuildGlyphAtlasTextCommand(
     const LayoutLine& line = layout.lines[lineIndex];
     for (std::size_t glyphIndex = 0; glyphIndex < line.glyphs.size(); ++glyphIndex) {
       const ShapedGlyph& glyph = line.glyphs[glyphIndex];
-      if (command.hasFill && !ensureRecord(glyph.glyphIndex, false)) {
+      if (command.hasFill && !ensureRecord(glyph, false)) {
         return false;
       }
-      if (command.hasStroke && !ensureRecord(glyph.glyphIndex, true)) {
+      if (command.hasStroke && !ensureRecord(glyph, true)) {
         return false;
       }
     }
@@ -1403,7 +1465,7 @@ bool BuildGlyphAtlasTextCommand(
       const LayoutLine& line = layout.lines[lineIndex];
       for (std::size_t glyphIndex = 0; glyphIndex < line.glyphs.size(); ++glyphIndex) {
         const ShapedGlyph& glyph = line.glyphs[glyphIndex];
-        const std::uint64_t key = MakeGlyphAtlasRecordKey(glyph.glyphIndex, stroke);
+        const std::uint64_t key = MakeGlyphAtlasRecordKey(glyph, stroke);
         const auto recordIt = records.find(key);
         if (recordIt == records.end()) {
           continue;
@@ -1784,17 +1846,6 @@ bool ComputeOutlineTextGeometry(const SceneCommand& command, OutlineGeometry* ou
     return false;
   }
 
-  FaceHandle faceHandle;
-  if (!LoadFace(
-        command.fontName,
-        command.fontPath,
-        command.fontSourceKind,
-        command.textStyle,
-        command.textSize,
-        true,
-        &faceHandle)) {
-    return false;
-  }
 
   outGeometry->metrics = layout.metrics;
   outGeometry->contours.clear();
@@ -1804,19 +1855,19 @@ bool ComputeOutlineTextGeometry(const SceneCommand& command, OutlineGeometry* ou
     const LayoutLine& line = layout.lines[i];
     for (std::size_t g = 0; g < line.glyphs.size(); ++g) {
       const ShapedGlyph& shaped = line.glyphs[g];
-      if (FT_Load_Glyph(faceHandle.face, shaped.glyphIndex, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING) != 0) {
+      if (FT_Load_Glyph(shaped.face, shaped.glyphIndex, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING) != 0) {
         continue;
       }
-      if (faceHandle.face->glyph->format != FT_GLYPH_FORMAT_OUTLINE ||
-          faceHandle.face->glyph->outline.n_contours <= 0 ||
-          faceHandle.face->glyph->outline.n_points <= 0) {
+      if (shaped.face->glyph->format != FT_GLYPH_FORMAT_OUTLINE ||
+          shaped.face->glyph->outline.n_contours <= 0 ||
+          shaped.face->glyph->outline.n_points <= 0) {
         continue;
       }
 
       const double glyphBaseX = line.baselineX + shaped.x + shaped.xOffset;
       const double glyphBaseY = line.baselineY - shaped.yOffset;
       AppendGlyphOutlineContours(
-        faceHandle.face->glyph->outline,
+        shaped.face->glyph->outline,
         glyphBaseX,
         glyphBaseY,
         command.transform,

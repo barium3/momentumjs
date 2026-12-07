@@ -267,7 +267,7 @@ window.momentumCodeBundle = (function () {
     runtimeMetadata,
   ) {
     const source = normalizeSource(code);
-    const sourceHash = hashString(source);
+    const sourceHash = hashString(code);
     const comp = window.momentumPluginBitmap.getCompConfig(compiled, fileName);
     const frozenController = cloneControllerContract(controller);
     const metadata = runtimeMetadata && typeof runtimeMetadata === "object"
@@ -293,6 +293,12 @@ window.momentumCodeBundle = (function () {
         checkpointInterval: 12,
       },
     };
+    // Native execution uses normalized JS and resolves resource values at call time.
+    // Keep the exact editor spelling when normalization changed it.
+    if (code !== source) bundle.editorSource = code;
+    if (window.momentumPluginAsset && window.extensionPath) {
+      bundle.assetRoot = window.momentumPluginAsset.userDirectory();
+    }
     if (metadata.debugTracePath) {
       bundle.debugTracePath = String(metadata.debugTracePath);
     }
@@ -300,7 +306,6 @@ window.momentumCodeBundle = (function () {
   }
 
   function buildRuntimeBundle(code, compiled, fileName, runtimeControllerConfigs) {
-    const source = normalizeSource(code);
     const staticControllerConfigs = compiled &&
       compiled.controllers &&
       Array.isArray(compiled.controllers.configs)
@@ -313,7 +318,7 @@ window.momentumCodeBundle = (function () {
     const controllerHash = controllerConfigs.length > 0
       ? hashString(stableSerialize(controllerConfigs))
       : "none";
-    return buildBundleWithController(source, compiled, fileName, {
+    return buildBundleWithController(code, compiled, fileName, {
       hash: controllerHash,
       configs: controllerConfigs,
     });

@@ -57,40 +57,45 @@ const service = context.momentumBitmapControllerBootstrap.createService({
 });
 
 assert.deepEqual(Object.keys(service), ["discoverBitmapControllers"]);
-const controllers = await service.discoverBitmapControllers("draw();", {
-  ok: true,
-});
-assert.deepEqual(Array.from(controllers), []);
-assert.equal(absolutizeCount, 1);
+await assert.rejects(service.discoverBitmapControllers("draw();", { ok: true }), /p5.js/);
+assert.equal(absolutizeCount, 0);
 assert.equal(planCount, 1);
 assert.equal(compilerCount, 0);
 
-let executorBootstrapOptions = null;
-const executorCompiler = { compile() {} };
+const calls = [];
 const executorContext = {
-  Promise,
-  momentumBitmapControllerBootstrap: {
-    createService(options) {
-      executorBootstrapOptions = options;
-      return { discoverBitmapControllers() { return Promise.resolve([]); } };
-    },
+  momentumAnalysisJobs: {
+    begin() { return () => {}; },
+    execute(job) { calls.push(job); return Promise.resolve(["ok"]); },
   },
-  momentumPluginAsset: { absolutizeBitmapAssetCalls() {} },
-  sketchCompiler: executorCompiler,
 };
 executorContext.window = executorContext;
-executorContext.globalThis = executorContext;
-vm.runInNewContext(executorSource, executorContext, {
-  filename: "codeExecutor.js",
+vm.runInNewContext(executorSource, executorContext);
+assert.deepEqual(await executorContext.codeExecutor.discoverBitmapControllers("setup();", { config: { width: 100 } }), ["ok"]);
+assert.equal(calls[0].kind, "bitmap");
+assert.equal(calls[0].config.width, 100);
+let applyCount = 0;
+let current = true;
+let analyze = async () => { throw new Error("analysis failed"); };
+executorContext.momentumAnalysisJobs.execute = job => analyze(job);
+Object.assign(executorContext, {
+  codePreprocessor: { stripComments: text => text },
+  ImageAnalyzer: class {},
+  FontAnalyzer: class { init() {} collectFontMetricsFromNames() { return {}; } },
+  momentumPluginAsset: { absolutizeAeFontPaths: plan => plan },
+  momentumPluginBridge: {
+    async loadMomentumLibrary() { current = false; },
+    async sendPayload() { ++applyCount; },
+  },
+  sketchCompiler: { compile: () => ({
+    ok: true, assets: { images: [], fonts: [] }, config: { width: 32, height: 32 },
+    output: { setupCode: "createCanvas(32,32)" },
+  }) },
 });
-assert.ok(
-  executorContext.codeExecutor,
-  "Code Executor must finish loading without undeclared dependencies",
-);
-assert.equal(
-  executorBootstrapOptions.getCompiler(),
-  executorCompiler,
-  "Bitmap Controller bootstrap must receive the fixed compiler contract",
-);
-
-console.log("Code Executor bootstrap workflow: OK");
+await assert.rejects(executorContext.codeExecutor.executeUserCode("setup()", "test"), /analysis failed/);
+assert.equal(applyCount, 0);
+analyze = async () => ({ setupRenderLayers: [], drawRenderLayers: [] });
+function checkCurrent() { if (!current) throw new Error("cancelled"); }
+await assert.rejects(executorContext.codeExecutor.executeUserCode("setup()", "test", checkCurrent), /cancelled/);
+assert.equal(applyCount, 0);
+console.log("Code Executor isolated bootstrap workflow: OK");

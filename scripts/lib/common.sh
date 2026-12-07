@@ -10,6 +10,22 @@ MOMENTUM_SUPPORT_DIR="${MOMENTUM_SUPPORT_DIR:-${HOME}/Library/Application Suppor
 MOMENTUM_UNINSTALL_DIR="${MOMENTUM_UNINSTALL_DIR:-${MOMENTUM_SUPPORT_DIR}/uninstall}"
 DEFAULT_CEP_DEBUG_VERSIONS="6 7 8 9 10 11 12 13 14 15"
 
+dev_build_dir() {
+  if [ -n "${MOMENTUM_DEV_BUILD_DIR:-}" ]; then
+    printf '%s\n' "${MOMENTUM_DEV_BUILD_DIR}"
+    return
+  fi
+  cache="${ROOT_DIR}/build/CMakeCache.txt"
+  if [ -f "${cache}" ]; then
+    cached_root="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "${cache}")"
+    if [ "${cached_root}" != "${ROOT_DIR}" ]; then
+      printf '%s\n' "${ROOT_DIR}/build-dev"
+      return
+    fi
+  fi
+  printf '%s\n' "${ROOT_DIR}/build"
+}
+
 require_macos() {
   if [ "$(uname -s)" != "Darwin" ]; then
     echo "Error: This script currently supports macOS only." >&2
@@ -86,7 +102,8 @@ resolve_extension_source() {
 }
 
 resolve_plugin_source() {
-  if [ -n "${MOMENTUM_PLUGIN_SOURCE:-}" ] && [ -d "${MOMENTUM_PLUGIN_SOURCE}/Contents/MacOS" ]; then
+  if [ -n "${MOMENTUM_PLUGIN_SOURCE:-}" ]; then
+    [ -d "${MOMENTUM_PLUGIN_SOURCE}/Contents/MacOS" ] || return 1
     printf '%s\n' "${MOMENTUM_PLUGIN_SOURCE}"
     return 0
   fi

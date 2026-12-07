@@ -1281,7 +1281,7 @@ Object.defineProperty(p5.Image.prototype, 'pixels', {
     return this._pixels;
   },
   set: function(value) {
-    this._pixels = Array.isArray(value) ? value.slice() : [];
+    this._pixels = __momentumIsPixelBuffer(value) ? value.slice() : [];
     this._pixelsLoaded = true;
   },
   enumerable: false,
@@ -1347,6 +1347,7 @@ function __momentumCacheImagePixel(imageValue, x, y, colorValue) {
 
 function __momentumReviveImageValue(value) {
   if (value == null) return value;
+  if (value instanceof Uint8ClampedArray || value instanceof Uint8Array) return value;
   if (Array.isArray(value)) {
     for (var i = 0; i < value.length; i += 1) {
       value[i] = __momentumReviveImageValue(value[i]);
@@ -1376,6 +1377,7 @@ function __momentumReviveImageValue(value) {
 
 function __momentumReviveGraphicsValue(value) {
   if (value == null) return value;
+  if (value instanceof Uint8ClampedArray || value instanceof Uint8Array) return value;
   if (Array.isArray(value)) {
     for (var i = 0; i < value.length; i += 1) {
       value[i] = __momentumReviveGraphicsValue(value[i]);
@@ -1409,6 +1411,10 @@ function __momentumReviveGraphicsValue(value) {
 }
 
 function __momentumReviveValue(value) {
+  if (value instanceof Uint8ClampedArray || value instanceof Uint8Array) return value;
+  if (value && value.__momentumType === 'PixelBuffer') {
+    return value.clamped ? new Uint8ClampedArray(value.data) : new Uint8Array(value.data);
+  }
   if (value == null) {
     return value;
   }
@@ -1552,10 +1558,15 @@ function __momentumImageDensity(imageValue) {
     : 1;
 }
 
+function __momentumIsPixelBuffer(value) {
+  return Array.isArray(value) || value instanceof Uint8ClampedArray || value instanceof Uint8Array;
+}
+
 function __momentumExpandCanvasPixels(imagePixels, imageWidth, imageHeight, density) {
+  if (density === 1 && imagePixels.length === imageWidth * imageHeight * 4) return imagePixels;
   var denseWidth = imageWidth * density;
   var denseHeight = imageHeight * density;
-  var expanded = new Array(denseWidth * denseHeight * 4);
+  var expanded = new Uint8ClampedArray(denseWidth * denseHeight * 4);
   for (var y = 0; y < denseHeight; y += 1) {
     var sourceY = Math.min(imageHeight - 1, Math.floor(y / density));
     for (var x = 0; x < denseWidth; x += 1) {
@@ -1572,6 +1583,7 @@ function __momentumExpandCanvasPixels(imagePixels, imageWidth, imageHeight, dens
 }
 
 function __momentumCompressCanvasPixels(densePixels, imageWidth, imageHeight, density) {
+  if (density === 1 && densePixels.length === imageWidth * imageHeight * 4) return densePixels;
   var denseWidth = imageWidth * density;
   var compressed = new Array(imageWidth * imageHeight * 4);
   for (var y = 0; y < imageHeight; y += 1) {
@@ -1632,7 +1644,7 @@ Object.defineProperty(globalThis, "pixels", {
     return __momentumCanvasPixelsLoaded ? __momentumCanvasPixels : [];
   },
   set: function(value) {
-    __momentumCanvasPixels = Array.isArray(value) ? value.slice() : [];
+    __momentumCanvasPixels = __momentumIsPixelBuffer(value) ? value.slice() : [];
     __momentumCanvasPixelsLoaded = true;
   },
   enumerable: true,
@@ -1710,7 +1722,10 @@ filter = function(filterKind, value) {
 };
 
 p5.Image.prototype.loadPixels = function() {
-  this.pixels = __momentumExpandImagePixels(this, __momentumNativeImageLoadPixels(this._imageData) || []);
+  // Native load returns an owned snapshot; the public setter's defensive copy
+  // is only needed for a user-supplied buffer.
+  this._pixels = __momentumExpandImagePixels(this, __momentumNativeImageLoadPixels(this._imageData) || []);
+  this._pixelsLoaded = true;
 };
 
 p5.Image.prototype.updatePixels = function(x, y, width, height) {
@@ -1891,7 +1906,7 @@ function __momentumCaptureGraphicsBindings() {
             _imageData: __momentumNormalizeImageData(__momentumCanvasImage._imageData),
           }
         : null,
-    canvasPixels: Array.isArray(__momentumCanvasPixels) ? __momentumCanvasPixels.slice() : [],
+    canvasPixels: __momentumIsPixelBuffer(__momentumCanvasPixels) ? __momentumCanvasPixels.slice() : [],
     canvasPixelsLoaded: !!__momentumCanvasPixelsLoaded,
     curveTightness: Number(__momentumCurveTightness) || 0,
   };
@@ -1915,7 +1930,8 @@ function __momentumRestoreGraphicsBindings(state) {
   __momentumNativeColorMode(__momentumColorMode);
   __momentumCurrentFontValue = __momentumReviveFontValue(state.currentFontValue);
   __momentumCanvasImage = __momentumReviveImageValue(state.canvasImageData || null);
-  __momentumCanvasPixels = Array.isArray(state.canvasPixels) ? state.canvasPixels.slice() : [];
+  var restoredPixels = __momentumReviveValue(state.canvasPixels);
+  __momentumCanvasPixels = __momentumIsPixelBuffer(restoredPixels) ? restoredPixels.slice() : [];
   __momentumCanvasPixelsLoaded = !!state.canvasPixelsLoaded;
   __momentumCurveTightness = Number(state.curveTightness) || 0;
 }
@@ -2158,6 +2174,9 @@ function __momentumSanitize(value) {
   var type = typeof value;
   if (type === 'number' || type === 'string' || type === 'boolean') return value;
   if (type === 'function' || type === 'undefined' || type === 'symbol') return undefined;
+  if (value instanceof Uint8ClampedArray || value instanceof Uint8Array) {
+    return {__momentumType: 'PixelBuffer', clamped: value instanceof Uint8ClampedArray, data: Array.from(value)};
+  }
   if (Array.isArray(value)) {
     return value.map(function(item) { return __momentumSanitize(item); });
   }
@@ -2207,6 +2226,14 @@ function __momentumCaptureState() {
 }
 function __momentumDeepAssign(target, source) {
   if (source === null || typeof source !== 'object') return source;
+  if (source.__momentumType === 'PixelBuffer') {
+    var restored = source.clamped ? new Uint8ClampedArray(source.data) : new Uint8Array(source.data);
+    if (target && target.constructor === restored.constructor && target.length === restored.length) {
+      target.set(restored);
+      return target;
+    }
+    return restored;
+  }
   if (Array.isArray(source)) {
     if (!Array.isArray(target)) target = [];
     target.length = source.length;

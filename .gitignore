@@ -34,6 +34,7 @@ user/*
 
 # Local build and release artifacts
 build/
+build-dev/
 build-arm64/
 build-universal/
 build-macos-x86_64/

@@ -887,13 +887,15 @@ bool EnsureImageTexture(
 
   std::lock_guard<std::mutex> lock(gMetalRendererMutex);
   auto& texturesById = gMetalImageTextures[cacheKey];
-  MetalImageTextureState& textureState = texturesById[asset.id];
+  const int logicalId = asset.logicalImageId ? asset.logicalImageId : asset.id;
+  MetalImageTextureState& textureState = texturesById[logicalId];
   const bool sceneBacked = asset.sceneBacked && static_cast<bool>(asset.sceneSource);
   const bool needsRecreate =
     !textureState.texture ||
     textureState.width != asset.width ||
     textureState.height != asset.height ||
-    textureState.sceneBacked != sceneBacked;
+    textureState.sceneBacked != sceneBacked ||
+    textureState.version != asset.version;
   if (needsRecreate) {
     id<MTLTexture> previous = textureState.texture;
     id<MTLTexture> previousScratch = textureState.scratchTexture;
@@ -980,9 +982,11 @@ bool EnsureImageTexture(
     textureState.version = asset.version;
   }
 
-  *outTexture = textureState.texture;
+  // An earlier batch in this command buffer may still sample this version
+  // after another draw replaces the logical image's cached texture.
+  *outTexture = [[textureState.texture retain] autorelease];
   if (outScratchTexture) {
-    *outScratchTexture = textureState.scratchTexture;
+    *outScratchTexture = [[textureState.scratchTexture retain] autorelease];
   }
   if (outNeedsUpdate) {
     *outNeedsUpdate = needsUpload;
@@ -993,7 +997,8 @@ bool EnsureImageTexture(
 void MarkImageTextureVersion(
   std::uint64_t cacheKey,
   int imageId,
-  std::uint64_t version
+  std::uint64_t version,
+  id<MTLTexture> texture
 ) {
   std::lock_guard<std::mutex> lock(gMetalRendererMutex);
   auto cacheIt = gMetalImageTextures.find(cacheKey);
@@ -1001,7 +1006,7 @@ void MarkImageTextureVersion(
     return;
   }
   auto imageIt = cacheIt->second.find(imageId);
-  if (imageIt == cacheIt->second.end()) {
+  if (imageIt == cacheIt->second.end() || imageIt->second.texture != texture) {
     return;
   }
   imageIt->second.version = version;
@@ -1288,7 +1293,7 @@ PF_Err RenderDrawPlanToTexture(
   std::uint64_t cacheKey,
   BitmapSurfaceStart surfaceStart,
   const PF_Pixel& surfaceColor,
-  std::unordered_set<int>* imageRenderStack,
+  std::unordered_set<const ScenePayload*>* imageRenderStack,
   std::string* errorMessage
 ) {
   if (!commandBuffer || !targetTexture || !scratchTexture) {
@@ -1298,7 +1303,7 @@ PF_Err RenderDrawPlanToTexture(
     return PF_Err_BAD_CALLBACK_PARAM;
   }
 
-  std::unordered_set<int> localImageStack;
+  std::unordered_set<const ScenePayload*> localImageStack;
   if (!imageRenderStack) {
     imageRenderStack = &localImageStack;
   }
@@ -1380,7 +1385,7 @@ PF_Err RenderDrawPlanToTexture(
       return imageTexture;
     }
 
-    if (imageRenderStack->find(asset.id) != imageRenderStack->end()) {
+    if (imageRenderStack->find(asset.sceneSource.get()) != imageRenderStack->end()) {
       if (errorMessage) {
         *errorMessage = "Detected recursive scene-backed image dependency.";
       }
@@ -1393,7 +1398,7 @@ PF_Err RenderDrawPlanToTexture(
       return nil;
     }
 
-    imageRenderStack->insert(asset.id);
+    imageRenderStack->insert(asset.sceneSource.get());
     PF_LayerDef sceneOutput{};
     sceneOutput.width = asset.width;
     sceneOutput.height = asset.height;
@@ -1407,7 +1412,7 @@ PF_Err RenderDrawPlanToTexture(
       &scenePlan,
       &scenePlanError
     )) {
-      imageRenderStack->erase(asset.id);
+      imageRenderStack->erase(asset.sceneSource.get());
       if (errorMessage) {
         *errorMessage = scenePlanError.empty()
           ? "Failed to build scene-backed image GPU plan."
@@ -1430,12 +1435,12 @@ PF_Err RenderDrawPlanToTexture(
       imageRenderStack,
       errorMessage
     );
-    imageRenderStack->erase(asset.id);
+    imageRenderStack->erase(asset.sceneSource.get());
     if (sceneErr != PF_Err_NONE) {
       return nil;
     }
 
-    MarkImageTextureVersion(cacheKey, asset.id, asset.version);
+    MarkImageTextureVersion(cacheKey, asset.logicalImageId ? asset.logicalImageId : asset.id, asset.version, imageTexture);
     return imageTexture;
   };
 
@@ -1462,6 +1467,19 @@ PF_Err RenderDrawPlanToTexture(
     resolvedImageTextures[imageId] = texture;
     return texture;
   };
+
+  // Resolving a graphics surface can encode a nested draw. Finish these
+  // dependencies before opening a render or compute encoder for the parent.
+  for (const auto& draw : plan.imageDraws) {
+    if (!resolveImageTextureById(draw.imageId)) return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
+  for (const auto& pass : plan.maskPasses) {
+    if (!resolveImageTextureById(pass.maskImageId)) return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
+  for (const auto& batch : plan.drawBatches) {
+    if (batch.clipImageId && !resolveImageTextureById(batch.clipImageId))
+      return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
 
   auto resolveClipTextureForBatch = [&](const BitmapDrawPlan::DrawBatch& batch) -> id<MTLTexture> {
     if (batch.clipImageId == 0) {
@@ -1518,10 +1536,10 @@ PF_Err RenderDrawPlanToTexture(
 
       const BitmapDrawPlan::FillTriangle& firstTriangle = plan.fillTriangles[batch.start];
       const simd_float4 fillColor = ToStraightFloatColor(firstTriangle.color);
-      const int startX = std::max(0, static_cast<int>(std::floor(geometry.bounds.x - 1.0f)));
-      const int startY = std::max(0, static_cast<int>(std::floor(geometry.bounds.y - 1.0f)));
-      const int endX = std::min(static_cast<int>(plan.width), static_cast<int>(std::ceil(geometry.bounds.z + 1.0f)));
-      const int endY = std::min(static_cast<int>(plan.height), static_cast<int>(std::ceil(geometry.bounds.w + 1.0f)));
+      const int startX = static_cast<int>(std::max(0.0, std::min(double(plan.width), std::floor(double(geometry.bounds.x - 1.0f)))));
+      const int startY = static_cast<int>(std::max(0.0, std::min(double(plan.height), std::floor(double(geometry.bounds.y - 1.0f)))));
+      const int endX = static_cast<int>(std::max(0.0, std::min(double(plan.width), std::ceil(double(geometry.bounds.z + 1.0f)))));
+      const int endY = static_cast<int>(std::max(0.0, std::min(double(plan.height), std::ceil(double(geometry.bounds.w + 1.0f)))));
       const std::uint32_t regionWidth =
         endX > startX ? static_cast<std::uint32_t>(endX - startX) : 0U;
       const std::uint32_t regionHeight =
@@ -1624,10 +1642,10 @@ PF_Err RenderDrawPlanToTexture(
 
       const BitmapDrawPlan::FillTriangle& firstTriangle = plan.strokeTriangles[batch.start];
       const simd_float4 fillColor = ToStraightFloatColor(firstTriangle.color);
-      const int startX = std::max(0, static_cast<int>(std::floor(geometry.bounds.x - 1.0f)));
-      const int startY = std::max(0, static_cast<int>(std::floor(geometry.bounds.y - 1.0f)));
-      const int endX = std::min(static_cast<int>(plan.width), static_cast<int>(std::ceil(geometry.bounds.z + 1.0f)));
-      const int endY = std::min(static_cast<int>(plan.height), static_cast<int>(std::ceil(geometry.bounds.w + 1.0f)));
+      const int startX = static_cast<int>(std::max(0.0, std::min(double(plan.width), std::floor(double(geometry.bounds.x - 1.0f)))));
+      const int startY = static_cast<int>(std::max(0.0, std::min(double(plan.height), std::floor(double(geometry.bounds.y - 1.0f)))));
+      const int endX = static_cast<int>(std::max(0.0, std::min(double(plan.width), std::ceil(double(geometry.bounds.z + 1.0f)))));
+      const int endY = static_cast<int>(std::max(0.0, std::min(double(plan.height), std::ceil(double(geometry.bounds.w + 1.0f)))));
       const std::uint32_t regionWidth = endX > startX ? static_cast<std::uint32_t>(endX - startX) : 0U;
       const std::uint32_t regionHeight = endY > startY ? static_cast<std::uint32_t>(endY - startY) : 0U;
       if (regionWidth == 0 || regionHeight == 0) {
@@ -1747,10 +1765,10 @@ PF_Err RenderDrawPlanToTexture(
           continue;
         }
 
-        const int startX = std::max(0, static_cast<int>(std::floor(pathFill.minX - 1.0f)));
-        const int startY = std::max(0, static_cast<int>(std::floor(pathFill.minY - 1.0f)));
-        const int endX = std::min(static_cast<int>(plan.width), static_cast<int>(std::ceil(pathFill.maxX + 1.0f)));
-        const int endY = std::min(static_cast<int>(plan.height), static_cast<int>(std::ceil(pathFill.maxY + 1.0f)));
+        const int startX = static_cast<int>(std::max(0.0, std::min(double(plan.width), std::floor(double(pathFill.minX - 1.0f)))));
+        const int startY = static_cast<int>(std::max(0.0, std::min(double(plan.height), std::floor(double(pathFill.minY - 1.0f)))));
+        const int endX = static_cast<int>(std::max(0.0, std::min(double(plan.width), std::ceil(double(pathFill.maxX + 1.0f)))));
+        const int endY = static_cast<int>(std::max(0.0, std::min(double(plan.height), std::ceil(double(pathFill.maxY + 1.0f)))));
         const std::uint32_t regionWidth =
           endX > startX ? static_cast<std::uint32_t>(endX - startX) : 0U;
         const std::uint32_t regionHeight =

@@ -51,6 +51,30 @@ RuntimeControllerSlotKind ResolveControllerSlotKind(
   return slotSpec ? slotSpec->kind : RuntimeControllerSlotKind::kNone;
 }
 
+namespace {
+bool IsGetterKind(RuntimeControllerSlotKind kind) {
+  return kind == RuntimeControllerSlotKind::kPixelGetter ||
+         kind == RuntimeControllerSlotKind::kPropertyGetter;
+}
+}  // namespace
+
+int GetterStreamSlotForControllerSlot(
+  const RuntimeSketchBundle& bundle,
+  int logicalSlot
+) {
+  if (!IsGetterKind(ResolveControllerSlotKind(bundle, logicalSlot))) return -1;
+  return logicalSlot < kGetterSlotCount ? logicalSlot : -1;
+}
+
+int ControllerSlotForGetterStreamSlot(
+  const RuntimeSketchBundle& bundle,
+  int getterSlot
+) {
+  if (getterSlot < 0 || getterSlot >= kGetterSlotCount) return -1;
+  return IsGetterKind(ResolveControllerSlotKind(bundle, getterSlot))
+    ? getterSlot : -1;
+}
+
 std::string DefaultControllerLabel(
   RuntimeControllerSlotKind kind,
   int logicalSlot
@@ -63,6 +87,8 @@ std::string DefaultControllerLabel(
     case RuntimeControllerSlotKind::kCheckbox: return "Checkbox " + ordinal;
     case RuntimeControllerSlotKind::kSelect: return "Select " + ordinal;
     case RuntimeControllerSlotKind::kPoint: return "Point " + ordinal;
+    case RuntimeControllerSlotKind::kPixelGetter: return "Pixel Getter " + ordinal;
+    case RuntimeControllerSlotKind::kPropertyGetter: return "Property Getter " + ordinal;
     case RuntimeControllerSlotKind::kNone: return "Controller " + ordinal;
   }
   return "Controller " + ordinal;

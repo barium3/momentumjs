@@ -3,7 +3,8 @@
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
-BUILD_DIR="${ROOT_DIR}/build"
+. "${ROOT_DIR}/scripts/lib/common.sh"
+BUILD_DIR="$(dev_build_dir)"
 PLUGIN_DIR="${BUILD_DIR}/Debug/Momentum.plugin"
 PLUGIN_BINARY="${PLUGIN_DIR}/Contents/MacOS/Momentum"
 FRAMEWORKS_DIR="${PLUGIN_DIR}/Contents/Frameworks"
@@ -103,8 +104,6 @@ rewrite_framework_dependency_paths() {
 }
 
 sh "${ROOT_DIR}/scripts/check-ae-plugin-env.sh"
-
-rm -rf "${FRAMEWORKS_DIR}"
 
 cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -G Xcode
 cmake --build "${BUILD_DIR}" --config Debug

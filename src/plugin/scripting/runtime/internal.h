@@ -24,6 +24,7 @@ double GetFrameRate(PF_InData* in_data);
 
 std::string GetRuntimeSketchPath();
 std::string GetRuntimeDirectoryPath();
+std::string ResolveAssetPath(const std::string& source);
 std::string GetCreationTransportSketchPath(A_long creationToken);
 std::string GetCreationTransportBundlePath(A_long creationToken);
 

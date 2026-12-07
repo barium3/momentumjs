@@ -247,7 +247,8 @@ pub.runParsed = function (
   setupFullCodeArg,
   drawFullCodeArg,
   preloadFullCodeArg,
-  globalVarNamesArg
+  globalVarNamesArg,
+  ioRecordsArg
 ) {
   try {
     shapeQueue = [];
@@ -287,8 +288,9 @@ pub.runParsed = function (
       setupCode,
       drawCode
     );
-    var parsedTableData = collectTableDataFromCode(combinedCodeForTables);
-    var parsedJSONData = collectJSONDataFromCode(combinedCodeForTables);
+    var ioRecords = parseMaybeJSONArg(ioRecordsArg);
+    var parsedTableData = collectTableDataFromCode(combinedCodeForTables, ioRecords && ioRecords.tables);
+    var parsedJSONData = collectJSONDataFromCode(combinedCodeForTables, ioRecords && ioRecords.json);
 
     var normalizedSketch = normalizeGlobalOnlySketch(
       drawCode,
@@ -726,8 +728,9 @@ function pushLib(parts, label, code) {
 function getCorePreludeLib() {
   return [
     "var fps = 1 / thisComp.frameDuration;",
-    "var currentFrame = timeToFrames(time);",
-    "var currentTime = time;"
+    "var __momentumTargetFrame = Math.max(0, timeToFrames(time));",
+    "var currentFrame = 0;",
+    "var currentTime = 0;"
   ].join("\n");
 }
 
@@ -755,14 +758,11 @@ function getEngineStateLib(
   );
 
   return [
-    "function _readTextDocumentValue(raw) {",
-    "  return (raw && raw.text !== undefined) ? raw.text : (raw && raw.toString ? raw.toString() : raw);",
-    "}",
-    "function _createFreshEngineContext() {",
-    "  return {",
+    "var _ctx = {",
+    "    version: 3,",
     "    fps: fps,",
-    "    frame: currentFrame,",
-    "    time: currentTime,",
+    "    frame: __momentumTargetFrame,",
+    "    time: time,",
     "    env: { frameCount: 0, width: thisComp.width, height: thisComp.height },",
     "    shapes: [],",
     "    backgrounds: [],",
@@ -780,46 +780,7 @@ function getEngineStateLib(
     "    _drawCount: 0,",
     "    _loopRequested: false,",
     "    _redrawRequested: 0",
-    "  };",
-    "}",
-    "function _readPreviousEngineContext() {",
-    "  if (!(currentTime > 0)) return null;",
-    "  try {",
-    "    var previousRaw = thisProperty.valueAtTime(currentTime - thisComp.frameDuration);",
-    "    var previousJson = _readTextDocumentValue(previousRaw);",
-    "    if (!previousJson) return null;",
-    "    return JSON.parse(previousJson);",
-    "  } catch (e) {",
-    "    return null;",
-    "  }",
-    "}",
-    "function _normalizeEngineContext(ctx) {",
-    "  var next = (ctx && typeof ctx === 'object') ? ctx : _createFreshEngineContext();",
-    "  next.version = 3;",
-    "  next.fps = fps;",
-    "  next.frame = currentFrame;",
-    "  next.time = currentTime;",
-    "  if (!next.env || typeof next.env !== 'object') next.env = {};",
-    "  if (next._drawCount === undefined || next._drawCount === null) next._drawCount = 0;",
-    "  next.env.frameCount = next._drawCount;",
-    "  next.env.width = thisComp.width;",
-    "  next.env.height = thisComp.height;",
-    "  if (!next.setupShapes) next.setupShapes = next.shapes ? next.shapes.slice(0) : [];",
-    "  if (!next.drawShapes) next.drawShapes = [];",
-    "  if (!next.setupBackgrounds) next.setupBackgrounds = next.backgrounds ? next.backgrounds.slice(0) : [];",
-    "  if (!next.drawBackgrounds) next.drawBackgrounds = [];",
-    "  if (!next.globals || typeof next.globals !== 'object') next.globals = {};",
-    "  if (!next.controllers || next.controllers.length === undefined) next.controllers = [];",
-    "  if (next._lastComputedFrame === undefined || next._lastComputedFrame === null) next._lastComputedFrame = -1;",
-    "  if (next._looping === undefined) next._looping = true;",
-    "  if (next._setupDone === undefined) next._setupDone = false;",
-    "  if (next._inUserDraw === undefined) next._inUserDraw = false;",
-    "  if (next._hasDrawn === undefined) next._hasDrawn = false;",
-    "  if (next._loopRequested === undefined) next._loopRequested = false;",
-    "  if (next._redrawRequested === true) next._redrawRequested = 1;",
-    "  else if (!(next._redrawRequested >= 0)) next._redrawRequested = 0;",
-    "  return next;",
-    "}",
+    "};",
     "function _setMomentumRenderTargets(phase) {",
     "  __momentumPhase = phase || 'idle';",
     "  if (phase === 'setup') {",
@@ -848,7 +809,6 @@ function getEngineStateLib(
     "  _shapes = _ctx.shapes;",
     "  _backgrounds = _ctx.backgrounds;",
     "}",
-    "var _ctx = _normalizeEngineContext(_readPreviousEngineContext());",
     "var _fm = " + fontMetricsJson + ";",
     "var _imd = " + imageMetadataJson + ";",
     "var _td = " + tableDataJson + ";",
@@ -921,10 +881,8 @@ function buildExpression(
     if (!mathDeps.CORNER) mathDeps.CORNER = true;
   }
 
-  if (hasSetup) {
-    if (!mathDeps.randomSeed) mathDeps = mathDeps || {};
+  if (hasSetup || mathDeps.random || mathDeps.randomGaussian || mathDeps.noise || mathDeps.random2D || mathDeps.random3D) {
     mathDeps.randomSeed = true;
-    if (!mathDeps.noiseSeed) mathDeps = mathDeps || {};
     mathDeps.noiseSeed = true;
   }
 

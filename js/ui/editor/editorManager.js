@@ -1,10 +1,6 @@
 // Coordinates the editor surface, validation, execution, and temporary modes.
 window.editorManager = (function () {
   const CodeBundle = window.momentumCodeBundle;
-  const INDENT_CORRECTION_TRIGGER_CHARS = {
-    ";": true,
-    "}": true,
-  };
   const RENDER_MODE_STORAGE_KEY = "momentum.renderMode";
   const RENDER_MODE_POINTER_FOCUS_CLASS = "render-mode-pointer-focus";
   const DEFAULT_RENDER_MODE = "vector";
@@ -22,7 +18,6 @@ window.editorManager = (function () {
       let editor = null;
       let validation = null;
     let isAutoFormatting = false;
-    let isApplyingIndentCorrection = false;
     let isRunEnabled = false;
     let renderMode = "vector";
     let activeTemporaryModeLease = null;
@@ -182,228 +177,6 @@ window.editorManager = (function () {
       }
     }
 
-    function getIndentUnit() {
-      const model = editor && typeof editor.getModel === "function" ? editor.getModel() : null;
-      const options = model && typeof model.getOptions === "function" ? model.getOptions() : null;
-      const tabSize = options && typeof options.tabSize === "number" ? options.tabSize : 2;
-      const insertSpaces =
-        !options || typeof options.insertSpaces !== "boolean" ? true : options.insertSpaces;
-      return insertSpaces ? " ".repeat(Math.max(1, tabSize)) : "\t";
-    }
-
-    function buildIndentString(level) {
-      if (!level || level < 0) {
-        return "";
-      }
-
-      return getIndentUnit().repeat(level);
-    }
-
-    function countBraceDepthBeforeLine(model, lineNumber) {
-      let depth = 0;
-      let inBlockComment = false;
-      let inString = null;
-      let escaping = false;
-
-      for (let currentLine = 1; currentLine < lineNumber; currentLine += 1) {
-        const content = model.getLineContent(currentLine);
-        for (let index = 0; index < content.length; index += 1) {
-          const char = content.charAt(index);
-          const nextChar = content.charAt(index + 1);
-
-          if (inBlockComment) {
-            if (char === "*" && nextChar === "/") {
-              inBlockComment = false;
-              index += 1;
-            }
-            continue;
-          }
-
-          if (inString) {
-            if (escaping) {
-              escaping = false;
-              continue;
-            }
-
-            if (char === "\\") {
-              escaping = true;
-              continue;
-            }
-
-            if (char === inString) {
-              inString = null;
-            }
-            continue;
-          }
-
-          if (char === "/" && nextChar === "/") {
-            break;
-          }
-
-          if (char === "/" && nextChar === "*") {
-            inBlockComment = true;
-            index += 1;
-            continue;
-          }
-
-          if (char === "'" || char === '"' || char === "`") {
-            inString = char;
-            continue;
-          }
-
-          if (char === "{") {
-            depth += 1;
-            continue;
-          }
-
-          if (char === "}") {
-            depth = Math.max(0, depth - 1);
-          }
-        }
-      }
-
-      return depth;
-    }
-
-    function getPreviousSignificantLine(model, lineNumber) {
-      for (let currentLine = lineNumber - 1; currentLine >= 1; currentLine -= 1) {
-        const trimmed = model.getLineContent(currentLine).trim();
-        if (trimmed) {
-          return {
-            lineNumber: currentLine,
-            trimmed,
-          };
-        }
-      }
-
-      return null;
-    }
-
-    function isSingleLineControlHeader(trimmed) {
-      if (!trimmed) {
-        return false;
-      }
-
-      if (/[{;}]$/.test(trimmed)) {
-        return false;
-      }
-
-      return /^(if\b.*|else\b(?:\s+if\b.*)?|for\b.*|while\b.*|do\b|catch\b.*|finally\b)$/.test(
-        trimmed,
-      );
-    }
-
-    function getExpectedIndentLevel(model, lineNumber) {
-      const content = model.getLineContent(lineNumber);
-      const trimmed = content.trim();
-      const isBlankLine = trimmed.length === 0;
-
-      let depth = countBraceDepthBeforeLine(model, lineNumber);
-
-      if (!isBlankLine && /^[}\])]/.test(trimmed)) {
-        depth = Math.max(0, depth - 1);
-      }
-
-      if (!isBlankLine && /^(case\b|default\b)/.test(trimmed)) {
-        depth = Math.max(0, depth - 1);
-      }
-
-      const previousLine = getPreviousSignificantLine(model, lineNumber);
-      if (previousLine) {
-        if (/^(case\b|default\b)/.test(previousLine.trimmed) && /:\s*$/.test(previousLine.trimmed)) {
-          depth += 1;
-        } else if (isSingleLineControlHeader(previousLine.trimmed)) {
-          depth += 1;
-        }
-      }
-
-      return depth;
-    }
-
-    function correctCurrentLineIndentation() {
-      if (isApplyingIndentCorrection || isAutoFormatting || !editor) {
-        return;
-      }
-
-      const model = editor.getModel();
-      const selection =
-        typeof editor.getSelection === "function" ? editor.getSelection() : null;
-      if (!model || !selection || !selection.isEmpty()) {
-        return;
-      }
-
-      const lineNumber = selection.positionLineNumber;
-      const content = model.getLineContent(lineNumber);
-
-      const expectedIndentLevel = getExpectedIndentLevel(model, lineNumber);
-      if (expectedIndentLevel === null) {
-        return;
-      }
-
-      const currentIndentMatch = content.match(/^(\s*)/);
-      const currentIndent = currentIndentMatch ? currentIndentMatch[1] : "";
-      const expectedIndent = buildIndentString(expectedIndentLevel);
-
-      if (currentIndent === expectedIndent) {
-        return;
-      }
-
-      const indentDelta = expectedIndent.length - currentIndent.length;
-      const nextColumn = Math.max(1, selection.positionColumn + indentDelta);
-
-      isApplyingIndentCorrection = true;
-      editor.executeEdits(
-        "auto-indent-correction",
-        [
-          {
-            range: new monaco.Range(lineNumber, 1, lineNumber, currentIndent.length + 1),
-            text: expectedIndent,
-          },
-        ],
-        [
-          new monaco.Selection(
-            lineNumber,
-            nextColumn,
-            lineNumber,
-            nextColumn,
-          ),
-        ],
-      );
-      isApplyingIndentCorrection = false;
-    }
-
-    function scheduleIndentCorrection() {
-      setTimeout(() => {
-        correctCurrentLineIndentation();
-      }, 0);
-    }
-
-    function changeTextContainsIndentTrigger(text) {
-      if (!text) {
-        return false;
-      }
-
-      return text.indexOf("}") !== -1 || text.indexOf(";") !== -1 || text.indexOf("\n") !== -1;
-    }
-
-    function shouldCorrectIndentFromChangeEvent(event) {
-      if (!event || event.isFlush || event.isUndoing || event.isRedoing) {
-        return false;
-      }
-
-      if (!Array.isArray(event.changes) || !event.changes.length) {
-        return false;
-      }
-
-      return event.changes.some((change) => {
-        if (!change) {
-          return false;
-        }
-
-        return changeTextContainsIndentTrigger(change.text);
-      });
-    }
-
     function canAutoFormatCurrentModel() {
       if (!editor || typeof editor.getAction !== "function") {
         return false;
@@ -462,23 +235,7 @@ window.editorManager = (function () {
         manager.editor = editor;
         window.dispatchEvent(new CustomEvent("momentum:editor-ready"));
 
-        editor.onDidChangeModelContent((event) => {
-          if (shouldCorrectIndentFromChangeEvent(event)) {
-            scheduleIndentCorrection();
-          }
-        });
-
-        editor.onDidType((text) => {
-          if (
-            !text ||
-            (!INDENT_CORRECTION_TRIGGER_CHARS[text] && !changeTextContainsIndentTrigger(text))
-          ) {
-            return;
-          }
-
-          scheduleIndentCorrection();
-        });
-
+        // Monaco owns typed indentation and its undo transaction.
         editor.onDidChangeCursorSelection(() => {
           interactions.rememberNonEmptySelections(editor.getSelections() || []);
         });
@@ -506,8 +263,8 @@ window.editorManager = (function () {
       });
     }
 
-    function runVectorScript(code, fileName) {
-      return window.codeExecutor.executeUserCode(code, fileName).catch((error) =>
+    function runVectorScript(code, fileName, checkCurrent) {
+      return window.codeExecutor.executeUserCode(code, fileName, checkCurrent).catch((error) =>
         console.error(
           "Execution error:",
           error && error.message ? error.message : String(error),
@@ -523,11 +280,8 @@ window.editorManager = (function () {
       return window.momentumPluginBitmap.reportApplyMomentumWarnings(result);
     }
 
-    function runBitmapScript(code, fileName) {
+    function runBitmapScript(code, fileName, checkCurrent) {
       const canonicalSource = CodeBundle.normalizeSource(code);
-      const bitmapRuntimeCode = CodeBundle.normalizeSource(
-        window.momentumPluginAsset.absolutizeBitmapAssetCalls(canonicalSource),
-      );
       const compiled = window.sketchCompiler.compile(canonicalSource);
 
       if (!compiled || !compiled.ok) {
@@ -545,20 +299,21 @@ window.editorManager = (function () {
         window.codeExecutor.discoverBitmapControllers(
           canonicalSource,
           compiled,
+          checkCurrent,
         );
 
       return Promise.resolve(runtimeControllerPromise)
-        .catch(() => [])
         .then((runtimeControllerConfigs) => {
+          checkCurrent();
           const bundle = CodeBundle.buildRuntimeBundle(
-            bitmapRuntimeCode,
+            code,
             compiled,
             extractRunTargetName(canonicalSource, fileName || "New Composition"),
             runtimeControllerConfigs,
           );
           return window.momentumPluginBitmap.applyRuntimeBundle(
             bundle,
-            bitmapRuntimeCode,
+            canonicalSource,
           );
         })
         .then((applyResultText) => {
@@ -584,7 +339,7 @@ window.editorManager = (function () {
         });
     }
 
-    function runScript() {
+    async function runScript() {
       if (
         !isRunEnabled ||
         window.effectCodeManager.isActive()
@@ -592,38 +347,42 @@ window.editorManager = (function () {
         return Promise.resolve(false);
       }
 
-      return formatDocument()
-        .catch(() => false)
-        .then(() => {
-          const code = editor.getValue();
-          const fileName = window.fileManager.getCurrentFileName();
-          const selectedRenderMode = renderMode;
-          window.debugTraceManager.stopAndClear();
-          const runtimeModeInfo = syncRuntimeModeUI(code);
-          const effectiveRenderMode = runtimeModeInfo.effectiveMode;
-          if (effectiveRenderMode !== normalizeRenderMode(renderMode)) {
-            setRenderMode(effectiveRenderMode);
-          }
-          const validationResult = diagnoseCode(code);
-          if (CodeBundle.hasFatalDiagnostics(validationResult)) {
-            const primaryDiagnostic = CodeBundle.getPrimaryDiagnostic(validationResult);
-            if (primaryDiagnostic) {
-              console.error(
-                "Compile error:",
-                CodeBundle.formatDiagnostic(primaryDiagnostic),
-              );
-            }
-            return;
-          }
+      const checkCurrent = window.momentumAnalysisJobs.begin();
+      // Snapshots and callsite offsets belong to the source at the moment of Run.
+      const code = editor.getValue();
+      const fileName = window.fileManager.getCurrentFileName();
+      const selectedRenderMode = renderMode;
+      await formatDocument().catch(() => false);
+      try {
+        checkCurrent();
+      } catch (_cancelled) {
+        return false;
+      }
+      window.debugTraceManager.stopAndClear();
+      const runtimeModeInfo = syncRuntimeModeUI(code);
+      const effectiveRenderMode = runtimeModeInfo.effectiveMode;
+      if (effectiveRenderMode !== normalizeRenderMode(renderMode)) {
+        setRenderMode(effectiveRenderMode);
+      }
+      const validationResult = diagnoseCode(code);
+      if (CodeBundle.hasFatalDiagnostics(validationResult)) {
+        const primaryDiagnostic = CodeBundle.getPrimaryDiagnostic(validationResult);
+        if (primaryDiagnostic) {
+          console.error(
+            "Compile error:",
+            CodeBundle.formatDiagnostic(primaryDiagnostic),
+          );
+        }
+        return;
+      }
 
-          reportRuntimeModeSwitch(runtimeModeInfo, selectedRenderMode);
+      reportRuntimeModeSwitch(runtimeModeInfo, selectedRenderMode);
 
-          if (effectiveRenderMode === "bitmap") {
-            return runBitmapScript(code, fileName);
-          }
+      if (effectiveRenderMode === "bitmap") {
+        return runBitmapScript(code, fileName, checkCurrent);
+      }
 
-          return runVectorScript(code, fileName);
-        });
+      return runVectorScript(code, fileName, checkCurrent);
     }
 
     function acquireTemporaryMode(owner) {

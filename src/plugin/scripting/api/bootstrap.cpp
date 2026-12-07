@@ -139,6 +139,8 @@ constexpr JsCallbackRegistration kRuntimeCallbackRegistrations[] = {
   {"tint", JsTint},
   {"noTint", JsNoTint},
   {"createImage", JsMomentumNativeCreateImage},
+  {"__momentumNativeGetterPropertyAtTime", JsMomentumNativeGetterPropertyAtTime},
+  {"__momentumNativeGetterImage", JsMomentumNativeGetterImage},
   {"__momentumNativeLoadFont", JsMomentumNativeLoadFont},
   {"__momentumNativeFontTextBounds", JsMomentumNativeFontTextBounds},
   {"__momentumNativeFontTextToPoints", JsMomentumNativeFontTextToPoints},

@@ -213,7 +213,7 @@ function createShapeWrapper(options) {
         var srcPath =
           imgArg && imgArg._momentumPath ? imgArg._momentumPath : null;
         if (srcPath) {
-          renderExtra = { src: srcPath };
+          renderExtra = { src: srcPath, fullPath: imgArg._momentumFullPath };
         }
       }
       context.renderOrder.push(

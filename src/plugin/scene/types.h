@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -123,11 +124,16 @@ enum BlendMode {
 };
 
 struct RuntimeImagePixelBuffer {
+  // A temporary archive may reference these exact bytes after all in-memory
+  // scene owners are gone. The next edit must still detach the JS image.
+  std::atomic<bool> archived{false};
   std::vector<PF_Pixel> values;
 };
 
 struct RuntimeImageAsset {
   int id = 0;
+  // Nonzero on a second version of one logical image in the same scene.
+  int logicalImageId = 0;
   std::string source;
   std::string path;
   int width = 0;
@@ -157,8 +163,11 @@ inline bool HasImagePixels(const RuntimeImageAsset& asset) {
 inline std::vector<PF_Pixel>& AcquireWritableImagePixels(RuntimeImageAsset& asset) {
   if (!asset.pixelBuffer) {
     asset.pixelBuffer = std::make_shared<RuntimeImagePixelBuffer>();
-  } else if (asset.pixelBuffer.use_count() != 1) {
-    asset.pixelBuffer = std::make_shared<RuntimeImagePixelBuffer>(*asset.pixelBuffer);
+  } else if (asset.pixelBuffer.use_count() != 1 ||
+             asset.pixelBuffer->archived.load(std::memory_order_relaxed)) {
+    auto copy = std::make_shared<RuntimeImagePixelBuffer>();
+    copy->values = asset.pixelBuffer->values;
+    asset.pixelBuffer = std::move(copy);
   }
   return asset.pixelBuffer->values;
 }
@@ -239,6 +248,28 @@ struct ScenePayload {
   std::unordered_map<int, RuntimeImageAsset> imageAssets;
   std::vector<SceneCommand> commands;
 };
+
+// Commands resolve images after the user finishes drawing. Preserve the first
+// capture under the public ID and assign a private ID to subsequent versions.
+// This also applies to masks and to commands inside offscreen graphics.
+inline int CaptureSceneImage(ScenePayload& scene, const RuntimeImageAsset& asset, int& nextImageId) {
+  const auto first = scene.imageAssets.find(asset.id);
+  if (first == scene.imageAssets.end()) {
+    scene.imageAssets.emplace(asset.id, asset);
+    return asset.id;
+  }
+  if (first->second.version == asset.version) return asset.id;
+  for (const auto& entry : scene.imageAssets) {
+    if (entry.second.logicalImageId == asset.id && entry.second.version == asset.version)
+      return entry.first;
+  }
+  RuntimeImageAsset snapshot = asset;
+  snapshot.logicalImageId = asset.id;
+  snapshot.id = nextImageId++;
+  const int id = snapshot.id;
+  scene.imageAssets.emplace(id, std::move(snapshot));
+  return id;
+}
 
 struct RuntimeStyleState {
   PF_Pixel currentFill = {255, 255, 255, 255};

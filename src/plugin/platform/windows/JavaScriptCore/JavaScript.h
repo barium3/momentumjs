@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 struct MomentumJSContext;
 struct MomentumJSString;
@@ -13,6 +14,7 @@ using JSValueRef = MomentumJSValue*;
 using JSObjectRef = MomentumJSValue*;
 using JSClassRef = void*;
 using JSPropertyAttributes = unsigned;
+using JSChar = std::uint16_t;
 
 constexpr JSPropertyAttributes kJSPropertyAttributeNone = 0;
 
@@ -32,7 +34,10 @@ void JSGarbageCollect(JSContextRef ctx);
 JSObjectRef JSContextGetGlobalObject(JSContextRef ctx);
 
 JSStringRef JSStringCreateWithUTF8CString(const char* string);
+JSStringRef JSStringCreateWithCharacters(const JSChar* characters, std::size_t length);
 void JSStringRelease(JSStringRef string);
+std::size_t JSStringGetLength(JSStringRef string);
+const JSChar* JSStringGetCharactersPtr(JSStringRef string);
 std::size_t JSStringGetMaximumUTF8CStringSize(JSStringRef string);
 std::size_t JSStringGetUTF8CString(
   JSStringRef string,
@@ -50,6 +55,8 @@ JSValueRef JSValueMakeFromJSONString(JSContextRef ctx, JSStringRef string);
 bool JSValueIsUndefined(JSContextRef ctx, JSValueRef value);
 bool JSValueIsNull(JSContextRef ctx, JSValueRef value);
 bool JSValueIsBoolean(JSContextRef ctx, JSValueRef value);
+bool JSValueIsNumber(JSContextRef ctx, JSValueRef value);
+bool JSValueIsArray(JSContextRef ctx, JSValueRef value);
 bool JSValueIsString(JSContextRef ctx, JSValueRef value);
 bool JSValueIsObject(JSContextRef ctx, JSValueRef value);
 bool JSValueToBoolean(JSContextRef ctx, JSValueRef value);
@@ -72,6 +79,12 @@ void JSValueProtect(JSContextRef ctx, JSValueRef value);
 void JSValueUnprotect(JSContextRef ctx, JSValueRef value);
 
 JSObjectRef JSObjectMake(JSContextRef ctx, JSClassRef jsClass, void* data);
+JSObjectRef JSObjectMakeError(
+  JSContextRef ctx,
+  std::size_t argumentCount,
+  const JSValueRef arguments[],
+  JSValueRef* exception
+);
 JSObjectRef JSObjectMakeArray(
   JSContextRef ctx,
   std::size_t argumentCount,

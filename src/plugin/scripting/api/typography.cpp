@@ -202,18 +202,11 @@ FontDescriptor BuildRequestedFontDescriptor(const std::string& source) {
   FontDescriptor descriptor;
   descriptor.source = NormalizeFontSource(source);
 
-  const std::filesystem::path sourcePath(descriptor.source);
+  const auto sourcePath = std::filesystem::u8path(descriptor.source);
   if (sourcePath.is_absolute() || EndsWithFontExtension(descriptor.source)) {
     descriptor.fontSourceKind = "file";
-    std::filesystem::path resolvedPath = sourcePath;
-    if (!resolvedPath.is_absolute()) {
-      const std::string runtimeDirectory = runtime_internal::GetRuntimeDirectoryPath();
-      if (!runtimeDirectory.empty()) {
-        resolvedPath = std::filesystem::path(runtimeDirectory) / resolvedPath;
-      }
-    }
-    descriptor.fontPath = resolvedPath.lexically_normal().string();
-    descriptor.fontName = sourcePath.stem().string();
+    descriptor.fontPath = runtime_internal::ResolveAssetPath(descriptor.source);
+    descriptor.fontName = sourcePath.stem().u8string();
   } else {
     descriptor.fontSourceKind = "system";
     descriptor.fontName = descriptor.source;

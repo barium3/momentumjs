@@ -396,16 +396,10 @@ class Runner {
         return false;
       }
 
-      const int startX = std::max(0, static_cast<int>(std::floor(geometry.bounds.x - 1.0f)));
-      const int startY = std::max(0, static_cast<int>(std::floor(geometry.bounds.y - 1.0f)));
-      const int endX = std::min(
-        static_cast<int>(plan.width),
-        static_cast<int>(std::ceil(geometry.bounds.z + 1.0f))
-      );
-      const int endY = std::min(
-        static_cast<int>(plan.height),
-        static_cast<int>(std::ceil(geometry.bounds.w + 1.0f))
-      );
+      const int startX = static_cast<int>(std::max(0.0, std::min(double(plan.width), std::floor(double(geometry.bounds.x - 1.0f)))));
+      const int startY = static_cast<int>(std::max(0.0, std::min(double(plan.height), std::floor(double(geometry.bounds.y - 1.0f)))));
+      const int endX = static_cast<int>(std::max(0.0, std::min(double(plan.width), std::ceil(double(geometry.bounds.z + 1.0f)))));
+      const int endY = static_cast<int>(std::max(0.0, std::min(double(plan.height), std::ceil(double(geometry.bounds.w + 1.0f)))));
       if (endX <= startX || endY <= startY) {
         return true;
       }
@@ -458,14 +452,10 @@ class Runner {
         if (fill.contourCount == 0) {
           continue;
         }
-        const int startX = std::max(0, static_cast<int>(std::floor(fill.minX - 1.0f)));
-        const int startY = std::max(0, static_cast<int>(std::floor(fill.minY - 1.0f)));
-        const int endX = std::min(
-          static_cast<int>(plan.width), static_cast<int>(std::ceil(fill.maxX + 1.0f))
-        );
-        const int endY = std::min(
-          static_cast<int>(plan.height), static_cast<int>(std::ceil(fill.maxY + 1.0f))
-        );
+        const int startX = static_cast<int>(std::max(0.0, std::min(double(plan.width), std::floor(double(fill.minX - 1.0f)))));
+        const int startY = static_cast<int>(std::max(0.0, std::min(double(plan.height), std::floor(double(fill.minY - 1.0f)))));
+        const int endX = static_cast<int>(std::max(0.0, std::min(double(plan.width), std::ceil(double(fill.maxX + 1.0f)))));
+        const int endY = static_cast<int>(std::max(0.0, std::min(double(plan.height), std::ceil(double(fill.maxY + 1.0f)))));
         if (endX <= startX || endY <= startY) {
           continue;
         }
@@ -681,7 +671,7 @@ class Runner {
     (*images)[imageId] = resource;
 
     if (asset.sceneBacked && asset.sceneSource) {
-      if (imageRenderStack_.find(imageId) != imageRenderStack_.end()) {
+      if (imageRenderStack_.find(asset.sceneSource.get()) != imageRenderStack_.end()) {
         SetError(errorMessage_, "Detected recursive scene-backed image dependency.");
         return false;
       }
@@ -689,7 +679,7 @@ class Runner {
       if (!buffers_.Allocate(byteSize, "scene-backed image scratch", &scratch, errorMessage_)) {
         return false;
       }
-      imageRenderStack_.insert(imageId);
+      imageRenderStack_.insert(asset.sceneSource.get());
       PF_LayerDef sceneOutput{};
       sceneOutput.width = asset.width;
       sceneOutput.height = asset.height;
@@ -712,7 +702,7 @@ class Runner {
           ? scenePlan.surfaceColor
           : PF_Pixel{0, 0, 0, 0}
       );
-      imageRenderStack_.erase(imageId);
+      imageRenderStack_.erase(asset.sceneSource.get());
       if (!planned || !rendered) {
         if (!planned) {
           SetError(
@@ -753,7 +743,7 @@ class Runner {
   Buffer dummy_;
   Buffer canvas_;
   Buffer scratch_;
-  std::unordered_set<int> imageRenderStack_;
+  std::unordered_set<const ScenePayload*> imageRenderStack_;
 };
 
 }  // namespace

@@ -162,33 +162,37 @@ PF_Err EnsureSequenceDataHandleInitialized(
 }
 
 PF_Err CopyFlattenedSequenceData(PF_InData* in_data, PF_OutData* out_data) {
-  if (!out_data) {
+  if (!in_data || !out_data) {
     return PF_Err_BAD_CALLBACK_PARAM;
   }
 
+  out_data->sequence_data = nullptr;
   const PF_ConstHandle sourceHandle =
     runtime_internal::ResolveEffectSequenceDataHandle(in_data);
-  if (!in_data || !sourceHandle) {
-    out_data->sequence_data = NULL;
-    return PF_Err_INTERNAL_STRUCT_DAMAGED;
-  }
-
-  const auto handleSize = PF_GET_HANDLE_SIZE(sourceHandle);
+  // AE can request a flattened sequence before providing a live handle,
+  // including when saving a fresh effect. The only current sequence payload
+  // is a process-local identity, which must be zero in the project file.
+  const auto handleSize = sourceHandle ? PF_GET_HANDLE_SIZE(sourceHandle) : sizeof(SequenceCacheData);
   PF_Handle copyHandle = PF_NEW_HANDLE(handleSize);
   if (!copyHandle) {
     return PF_Err_OUT_OF_MEMORY;
   }
 
   void* destination = DH(copyHandle);
-  const void* source = DH(sourceHandle);
-  if (!destination || !source) {
+  const void* source = sourceHandle ? DH(sourceHandle) : nullptr;
+  if (!destination || (sourceHandle && !source)) {
     PF_DISPOSE_HANDLE(copyHandle);
     return PF_Err_INTERNAL_STRUCT_DAMAGED;
   }
 
-  std::memcpy(destination, source, handleSize);
+  if (source) {
+    std::memcpy(destination, source, handleSize);
+  } else {
+    const SequenceCacheData empty{kSequenceCacheDataMagic, kSequenceCacheDataVersion, 0};
+    std::memcpy(destination, &empty, sizeof(empty));
+  }
   auto* flattenedData = reinterpret_cast<SequenceCacheData*>(destination);
-  if (flattenedData &&
+  if (handleSize >= sizeof(SequenceCacheData) &&
       flattenedData->magic == kSequenceCacheDataMagic &&
       flattenedData->version == kSequenceCacheDataVersion) {
     // Sequence Data now carries lifecycle identity only. Process-local UI

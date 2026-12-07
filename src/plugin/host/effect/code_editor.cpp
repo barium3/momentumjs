@@ -2,6 +2,7 @@
 #include "host/effect/code_editor.h"
 #undef MOMENTUM_CODE_EDITOR_INTERNALS
 
+#include "controllers/getter_binding.h"
 #include "controllers/schema.h"
 #include "host/code/snapshot.h"
 #include "host/code/timeline.h"
@@ -987,20 +988,16 @@ A_Err ResolveCodeStreamUniqueId(
     return A_Err_GENERIC;
   }
   *uniqueId = 0;
-#if !MOMENTUM_AE_HAS_UNIQUE_STREAM_ID
-  *uniqueId = ResolveLiveEffectSessionId(input);
-  return *uniqueId ? A_Err_NONE : A_Err_GENERIC;
-#else
   AEFX_SuiteScoper<AEGP_PFInterfaceSuite1> interfaceSuite(
     input,
     kAEGPPFInterfaceSuite,
     kAEGPPFInterfaceSuiteVersion1,
     NULL
   );
-  AEFX_SuiteScoper<AEGP_EffectSuite5> effectSuite(
+  AEFX_SuiteScoper<AEGP_EffectSuite4> effectSuite(
     input,
     kAEGPEffectSuite,
-    kAEGPEffectSuiteVersion5,
+    kAEGPEffectSuiteVersion4,
     NULL
   );
   AEFX_SuiteScoper<AEGP_StreamSuite6> streamSuite(
@@ -1042,7 +1039,6 @@ A_Err ResolveCodeStreamUniqueId(
     (void)effectSuite->AEGP_DisposeEffect(effectH);
   }
   return error;
-#endif
 }
 
 bool WriteCodeEditTextFileAtomically(
@@ -1653,10 +1649,10 @@ PF_Err ObserveCodeCueTimeline(
     kAEGPPFInterfaceSuiteVersion1,
     NULL
   );
-  AEFX_SuiteScoper<AEGP_EffectSuite5> effectSuite(
+  AEFX_SuiteScoper<AEGP_EffectSuite4> effectSuite(
     input,
     kAEGPEffectSuite,
-    kAEGPEffectSuiteVersion5,
+    kAEGPEffectSuiteVersion4,
     NULL
   );
   AEGP_EffectRefH effectH = NULL;
@@ -1792,10 +1788,10 @@ PF_Err InitializeEffectCodeDocument(
     kAEGPPFInterfaceSuiteVersion1,
     NULL
   );
-  AEFX_SuiteScoper<AEGP_EffectSuite5> effectSuite(
+  AEFX_SuiteScoper<AEGP_EffectSuite4> effectSuite(
     input,
     kAEGPEffectSuite,
-    kAEGPEffectSuiteVersion5,
+    kAEGPEffectSuiteVersion4,
     NULL
   );
   AEFX_SuiteScoper<AEGP_StreamSuite6> streamSuite(
@@ -2418,10 +2414,10 @@ PF_Err HandleCodeEditorSignal(
     kAEGPPFInterfaceSuiteVersion1,
     NULL
   );
-  AEFX_SuiteScoper<AEGP_EffectSuite5> effectSuite(
+  AEFX_SuiteScoper<AEGP_EffectSuite4> effectSuite(
     input,
     kAEGPEffectSuite,
-    kAEGPEffectSuiteVersion5,
+    kAEGPEffectSuiteVersion4,
     NULL
   );
   AEGP_EffectRefH effectH = NULL;
@@ -2493,9 +2489,9 @@ namespace {
 void ProcessNativeCodeCueReconcile(
   PendingNativeCodeCueReconcile job
 ) {
-  ScopedGlobalSuite<AEGP_EffectSuite5> effectSuite(
+  ScopedGlobalSuite<AEGP_EffectSuite4> effectSuite(
     kAEGPEffectSuite,
-    kAEGPEffectSuiteVersion5
+    kAEGPEffectSuiteVersion4
   );
   ScopedGlobalSuite<AEGP_StreamSuite6> streamSuite(
     kAEGPStreamSuite,
@@ -2699,9 +2695,9 @@ void ProcessNativeCodeCueReconcile(
 }
 
 void ProcessBaseCodeCommit(PendingCodeEditCommit job) {
-  ScopedGlobalSuite<AEGP_EffectSuite5> effectSuite(
+  ScopedGlobalSuite<AEGP_EffectSuite4> effectSuite(
     kAEGPEffectSuite,
-    kAEGPEffectSuiteVersion5
+    kAEGPEffectSuiteVersion4
   );
   ScopedGlobalSuite<AEGP_StreamSuite6> streamSuite(
     kAEGPStreamSuite,
@@ -3088,6 +3084,7 @@ A_Err CodeEditIdleHook(
 ) {
   (void)pluginRefcon;
   (void)idleRefcon;
+  CleanupUnusedGetterRelaysOnIdle(AegpRegistration().basicSuite, AegpRegistration().pluginId);
   bool panelWakeWaiting = false;
   std::optional<std::string> panelWakeToken =
     TakeDueCodeEditorPanelWake(&panelWakeWaiting);
@@ -3121,9 +3118,9 @@ A_Err CodeEditIdleHook(
     return A_Err_NONE;
   }
 
-  ScopedGlobalSuite<AEGP_EffectSuite5> effectSuite(
+  ScopedGlobalSuite<AEGP_EffectSuite4> effectSuite(
     kAEGPEffectSuite,
-    kAEGPEffectSuiteVersion5
+    kAEGPEffectSuiteVersion4
   );
   ScopedGlobalSuite<AEGP_StreamSuite6> streamSuite(
     kAEGPStreamSuite,
@@ -3451,10 +3448,10 @@ void ShutdownCodeEditor(PF_InData* input) {
     return;
   }
 
-  AEFX_SuiteScoper<AEGP_EffectSuite5> effectSuite(
+  AEFX_SuiteScoper<AEGP_EffectSuite4> effectSuite(
     input,
     kAEGPEffectSuite,
-    kAEGPEffectSuiteVersion5,
+    kAEGPEffectSuiteVersion4,
     NULL
   );
   if (abandoned.reconcile.has_value() &&

@@ -89,12 +89,14 @@ bool CodeSourcesAreEquivalent(
     left.sourceText == right.sourceText;
 }
 
-PF_Err AllocateCodeSnapshotHandle(
-  PF_InData* in_data,
+namespace {
+template <typename Handles>
+PF_Err AllocateSnapshot(
+  const Handles* handles,
   const CodeSnapshotValue& snapshot,
   PF_ArbitraryH* outHandle
 ) {
-  if (!in_data || !outHandle ||
+  if (!handles || !outHandle ||
       !IsCodeSnapshotValidSize(snapshot.sourceText.size(), snapshot.bundleText.size())) {
     return PF_Err_BAD_CALLBACK_PARAM;
   }
@@ -102,14 +104,14 @@ PF_Err AllocateCodeSnapshotHandle(
     sizeof(CodeSnapshotHeader) +
     snapshot.sourceText.size() +
     snapshot.bundleText.size();
-  PF_Handle handle = PF_NEW_HANDLE(static_cast<A_u_long>(handleSize));
+  PF_Handle handle = handles->host_new_handle(static_cast<A_u_long>(handleSize));
   if (!handle) {
     return PF_Err_OUT_OF_MEMORY;
   }
   auto* header =
-    reinterpret_cast<CodeSnapshotHeader*>(PF_LOCK_HANDLE(handle));
+    reinterpret_cast<CodeSnapshotHeader*>(handles->host_lock_handle(handle));
   if (!header) {
-    PF_DISPOSE_HANDLE(handle);
+    handles->host_dispose_handle(handle);
     return PF_Err_OUT_OF_MEMORY;
   }
   header->magic = kCodeSnapshotMagic;
@@ -131,9 +133,46 @@ PF_Err AllocateCodeSnapshotHandle(
       snapshot.bundleText.size()
     );
   }
-  PF_UNLOCK_HANDLE(handle);
+  handles->host_unlock_handle(handle);
   *outHandle = handle;
   return PF_Err_NONE;
+}
+
+}  // namespace
+
+PF_Err AllocateCodeSnapshotHandle(PF_InData* input, const CodeSnapshotValue& snapshot,
+                                  PF_ArbitraryH* outHandle) {
+  return AllocateSnapshot(input ? input->utils : nullptr, snapshot, outHandle);
+}
+
+PF_Err AllocateCodeSnapshotHandleWithSuite(const PF_HandleSuite1* handles,
+    const CodeSnapshotValue& snapshot, PF_ArbitraryH* outHandle) {
+  return AllocateSnapshot(handles, snapshot, outHandle);
+}
+
+PF_Err SetEventParamFromSnapshot(PF_InData* in_data, PF_ParamDef* parameter, PF_ArbitraryH snapshot) {
+  if (!in_data || !parameter || !parameter->u.arb_d.value || !snapshot)
+    return PF_Err_BAD_CALLBACK_PARAM;
+  const auto size = PF_GET_HANDLE_SIZE(snapshot);
+  const void* source = PF_LOCK_HANDLE(snapshot);
+  if (!source) return PF_Err_OUT_OF_MEMORY;
+
+  // The event parameter owns its handle. Resize via AE so a relocated handle
+  // is returned to the host, and leave the temporary snapshot with its caller.
+  PF_ArbitraryH& value = parameter->u.arb_d.value;
+  PF_Err error = PF_RESIZE_HANDLE(size, &value);
+  if (!error) {
+    void* destination = PF_LOCK_HANDLE(value);
+    if (destination) {
+      std::memcpy(destination, source, size);
+      PF_UNLOCK_HANDLE(value);
+      parameter->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
+    } else {
+      error = PF_Err_OUT_OF_MEMORY;
+    }
+  }
+  PF_UNLOCK_HANDLE(snapshot);
+  return error;
 }
 
 bool ReadCodeSnapshotHandle(

@@ -147,6 +147,36 @@ textFont(font, size)
 
 ---
 
+### Automatic system font fallback (Bitmap)
+
+Missing glyphs automatically use the operating system's font fallback candidates.
+The selected font continues to render the characters it supports. Fallback works
+for system fonts and loaded font files without an extra sketch setting.
+
+macOS uses Core Text's cascade; Windows uses DirectWrite system font fallback.
+Candidates whose font data cannot be read by the renderer are skipped where the
+system provides further candidates. This does not download fonts or guarantee
+coverage for scripts absent from the installed fonts. Color-only glyphs are not
+newly supported by this change.
+
+Layout retains the selected font for every shaped cluster, so measurement,
+wrapping, raster rendering, glyph atlases and outline/point extraction use the
+same font selection. Fallback choices are cached with a bounded cache; supported
+text takes the original single-font shaping path. Restart AE after installing
+new fonts to refresh the font catalog and fallback cache.
+
+```js
+function setup() {
+  createCanvas(640, 240);
+  textSize(48);
+}
+function draw() {
+  background(28);
+  fill(255);
+  text("Hello 中文 日本語 한국어", 24, 100);
+}
+```
+
 ## `textStyle(style)`
 
 Mode: Vector, Bitmap

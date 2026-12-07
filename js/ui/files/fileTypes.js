@@ -4,7 +4,7 @@ window.fileTypes = (function () {
     autoOpen: false,
     iconClass: "fa-file-alt",
     language: "plaintext",
-    previewKind: "text",
+    previewKind: "binary",
     runnable: false,
   };
   const IMAGE_TYPE = {
@@ -78,6 +78,9 @@ window.fileTypes = (function () {
     },
     getLanguage: function (value) {
       return getType(value).language;
+    },
+    isEditableText: function (value) {
+      return getType(value).previewKind === "text";
     },
     isImage: function (value) {
       return getType(value).previewKind === "image";

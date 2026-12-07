@@ -1,6 +1,10 @@
 #include <JavaScriptCore/JavaScript.h>
 
 #include <quickjs.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -13,6 +17,8 @@
 
 struct MomentumJSString {
   std::string value;
+  std::wstring characters;
+  bool charactersReady = false;
 };
 
 struct MomentumJSValue {
@@ -242,6 +248,39 @@ void JSStringRelease(JSStringRef string) {
   delete string;
 }
 
+JSStringRef JSStringCreateWithCharacters(const JSChar* characters, std::size_t length) {
+  auto* result = new MomentumJSString();
+  if (characters && length) {
+    const auto* wide = reinterpret_cast<const wchar_t*>(characters);
+    result->characters.assign(wide, length);
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, static_cast<int>(length),
+      nullptr, 0, nullptr, nullptr);
+    result->value.resize(bytes);
+    if (bytes) WideCharToMultiByte(CP_UTF8, 0, wide, static_cast<int>(length),
+      result->value.data(), bytes, nullptr, nullptr);
+  }
+  result->charactersReady = true;
+  return result;
+}
+
+const JSChar* JSStringGetCharactersPtr(JSStringRef string) {
+  if (!string) return nullptr;
+  if (!string->charactersReady) {
+    const int bytes = static_cast<int>(string->value.size());
+    const int length = MultiByteToWideChar(CP_UTF8, 0, string->value.data(), bytes, nullptr, 0);
+    string->characters.resize(length);
+    if (length) MultiByteToWideChar(CP_UTF8, 0, string->value.data(), bytes, string->characters.data(), length);
+    string->charactersReady = true;
+  }
+  static_assert(sizeof(wchar_t) == sizeof(JSChar), "Windows UTF-16 character size");
+  return reinterpret_cast<const JSChar*>(string->characters.data());
+}
+
+std::size_t JSStringGetLength(JSStringRef string) {
+  JSStringGetCharactersPtr(string);
+  return string ? string->characters.size() : 0;
+}
+
 std::size_t JSStringGetMaximumUTF8CStringSize(JSStringRef string) {
   return StringValue(string).size() + 1;
 }
@@ -325,6 +364,14 @@ bool JSValueIsNull(JSContextRef ctx, JSValueRef value) {
 bool JSValueIsBoolean(JSContextRef ctx, JSValueRef value) {
   (void)ctx;
   return value && JS_IsBool(value->value);
+}
+
+bool JSValueIsNumber(JSContextRef, JSValueRef value) {
+  return value && JS_IsNumber(value->value);
+}
+
+bool JSValueIsArray(JSContextRef ctx, JSValueRef value) {
+  return ctx && ctx->context && value && JS_IsArray(value->value);
 }
 
 bool JSValueIsString(JSContextRef ctx, JSValueRef value) {
@@ -428,6 +475,33 @@ JSObjectRef JSObjectMake(JSContextRef context, JSClassRef jsClass, void* data) {
   return context && context->context
     ? WrapOwned(context, JS_NewObject(context->context))
     : nullptr;
+}
+
+JSObjectRef JSObjectMakeError(JSContextRef context, std::size_t count,
+  const JSValueRef arguments[], JSValueRef* exception) {
+  if (exception) *exception = nullptr;
+  if (!context || !context->context) return nullptr;
+  JSValue error = JS_NewError(context->context);
+  if (!JS_IsException(error) && count && arguments && arguments[0] &&
+      !JS_IsUndefined(arguments[0]->value)) {
+    JSValue message = JS_ToString(context->context, arguments[0]->value);
+    if (JS_IsException(message)) {
+      JS_FreeValue(context->context, error);
+      StoreQuickJsException(context, exception);
+      return nullptr;
+    }
+    if (JS_DefinePropertyValueStr(context->context, error, "message", message,
+        JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+      JS_FreeValue(context->context, error);
+      StoreQuickJsException(context, exception);
+      return nullptr;
+    }
+  }
+  if (JS_IsException(error)) {
+    StoreQuickJsException(context, exception);
+    return nullptr;
+  }
+  return WrapOwned(context, error);
 }
 
 JSObjectRef JSObjectMakeArray(

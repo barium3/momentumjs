@@ -16,19 +16,11 @@ function getUserCodeLib(label, source) {
   ].join("\n");
 }
 
-function getSetupSeedWrapperLib(hasSetup, processedSetupFull) {
-  if (!(hasSetup && processedSetupFull)) return "";
-  var randomSeedValue = Math.floor(Math.random() * 1000000);
-  var noiseSeedValue = Math.floor(Math.random() * 1000000);
+function getExpressionSeedLib() {
+  // Embed the seeds once when the AE expression is generated.
   return [
-    "if (typeof setup === 'function') {",
-    "  var __momentumOriginalSetup = setup;",
-    "  setup = function () {",
-    "    randomSeed(" + randomSeedValue + ");",
-    "    noiseSeed(" + noiseSeedValue + ");",
-    "    return __momentumOriginalSetup.apply(this, arguments);",
-    "  };",
-    "}"
+    "if (typeof randomSeed === 'function') randomSeed(" + Math.floor(Math.random() * 1000000) + ");",
+    "if (typeof noiseSeed === 'function') noiseSeed(" + Math.floor(Math.random() * 1000000) + ");"
   ].join("\n");
 }
 
@@ -70,161 +62,58 @@ function buildUserScope(
   pullFromMainComp
 ) {
   return _compactTruthy([
+    getExpressionSeedLib(),
     getUserCodeLib("globals", processedGlobal),
     getUserCodeLib("preload", processedPreloadFull),
     getUserCodeLib("setup", processedSetupFull),
     getUserCodeLib("draw", processedDrawFull),
-    getSetupSeedWrapperLib(hasSetup, processedSetupFull),
     getMainCompGlobalsLib(globalVarNames, pullFromMainComp),
     getUserRegistryLib()
   ]);
 }
 
-function getPreloadRunLib(rewindLabel) {
-  return [
-    "// ===== Preload =====",
-    "// Run preload on first execution" + rewindLabel,
-    "if (_lastComputedFrame === -1 && __user__.preload) {",
-    "  __user__.preload();",
-    "}"
-  ].join("\n");
-}
-
-function getDrawCallLine(hasShapes) {
-  if (hasShapes) {
-    return "      _setMomentumRenderTargets('draw'); resetMatrix(); __user__.draw(); _refreshMergedRenderState();";
-  }
-  return "      _setMomentumRenderTargets('draw'); __user__.draw(); _refreshMergedRenderState();";
-}
-
-function getDrawIdleLib(hasShapes) {
-  return [
-    "  _render = true;",
-    "  _setMomentumRenderTargets();",
-    hasShapes ? "  resetMatrix();" : ""
-  ].join("\n");
-}
-
 function getDrawLoopLib(hasShapes, envDeps) {
+  // AE evaluates the expression independently for each requested frame. Replay in
+  // one lexical scope so closures, controller handles, RNG and style remain live.
   var block = [
-    "// ===== Draw Loop =====",
-    "// Run draw incrementally for newly requested frames",
-    "if (_needsFullRecompute || currentFrame > _lastComputedFrame) {",
-    "  // Replay from the last cached frame.",
-    "  var startFrame = _needsFullRecompute ? 0 : (_lastComputedFrame + 1);",
-    "  for (var f = startFrame, targetFrame = currentFrame; f <= targetFrame; f++) {",
-    "    currentFrame = f; currentTime = f / fps;"
+    "for (var __frame = 0; __frame <= __momentumTargetFrame; __frame++) {",
+    "  currentFrame = __frame; currentTime = __frame / fps;",
+    "  var __drawsThisFrame = _ctx._redrawRequested ||",
+    "    ((!_ctx._hasDrawn || _ctx._looping || _ctx._loopRequested) ? 1 : 0);",
+    "  _ctx._redrawRequested = 0; _ctx._loopRequested = false;",
+    "  for (var __draw = 0; __draw < __drawsThisFrame; __draw++) {",
+    "    _ctx.env.frameCount = ++_ctx._drawCount;"
   ];
-  block.push(
-    "    _render = (f === targetFrame);",
-    "    var __manualDraws = Math.floor(Number(_ctx._redrawRequested) || 0);",
-    "    var __drawsThisFrame = __manualDraws > 0",
-    "      ? __manualDraws",
-    "      : ((!_ctx._hasDrawn || _ctx._looping !== false || _ctx._loopRequested) ? 1 : 0);",
-    "    _ctx._redrawRequested = 0;",
-    "    _ctx._loopRequested = false;",
-    "    for (var __redrawIndex = 0; __redrawIndex < __drawsThisFrame; __redrawIndex++) {"
-  );
-  if (envDeps.frameCount) {
-    block.push("      frameCount = _ctx._drawCount + 1;");
+  if (envDeps.frameCount) block.push("    frameCount = _ctx._drawCount;");
+  if (hasShapes) {
+    block.push("    _callsiteCounters = {}; resetMatrix();");
   }
   block.push(
-    "      _ctx.env.frameCount = _ctx._drawCount + 1;",
-    "      _ctx._inUserDraw = true;",
-    "      try {",
-    getDrawCallLine(hasShapes),
-    "      } finally {",
-    "        _ctx._inUserDraw = false;",
-    "        __momentumPhase = 'idle';",
-    "      }",
-    "      _ctx._hasDrawn = true;",
-    "      _ctx._drawCount += 1;",
-    "    }",
+    // Retain the last actual draw if noLoop stops before the requested frame.
+    "    _render = " + (envDeps.noLoop ? "true" : "(__frame === __momentumTargetFrame)") + ";",
+    "    _setMomentumRenderTargets('draw'); _ctx._inUserDraw = true;",
+    "    try { __user__.draw(); } finally { _ctx._inUserDraw = false; __momentumPhase = 'idle'; }",
+    "    _ctx._hasDrawn = true;",
     "  }",
-    "  _ctx._lastComputedFrame = currentFrame;",
-    "} else if (currentFrame === _lastComputedFrame) {",
-    getDrawIdleLib(hasShapes),
-    "}"
+    "}",
+    "_refreshMergedRenderState();"
   );
   return block.join("\n");
-}
-
-function getFrameCachePreludeLib() {
-  return [
-    "// ===== Frame Cache =====",
-    "var _lastComputedFrame = (typeof _ctx._lastComputedFrame === 'number') ? _ctx._lastComputedFrame : -1;",
-    "var _needsFullRecompute = false;",
-    "if (currentFrame < _lastComputedFrame) {",
-    "  _lastComputedFrame = -1;",
-    "  _ctx._lastComputedFrame = -1;",
-    "  _needsFullRecompute = true;",
-    "}"
-  ].join("\n");
-}
-
-function getSetupLib(label, hasShapes) {
-  var block = [
-    "// ===== Setup =====",
-    label,
-    "if (_lastComputedFrame === -1) {",
-    "  _render = true;",
-    "  _setMomentumRenderTargets('setup');",
-    "  __user__.setup();",
-    "  _refreshMergedRenderState();",
-    "  _ctx._setupDone = true;",
-    "  __momentumPhase = 'idle';"
-  ];
-  if (hasShapes && label === "// Run setup on first execution") {
-    block.push("  resetMatrix();");
-  }
-  block.push("}");
-  return block.join("\n");
-}
-
-function getImplicitSetupCompleteLib() {
-  return [
-    "// ===== Implicit Setup =====",
-    "if (!_ctx._setupDone) _ctx._setupDone = true;",
-    "__momentumPhase = 'idle';"
-  ].join("\n");
-}
-
-function getFrameCacheUpdateLib(label) {
-  return [
-    "// ===== Frame Cache =====",
-    label,
-    "if (currentFrame > _lastComputedFrame) {",
-    "  _ctx._lastComputedFrame = currentFrame;",
-    "}"
-  ].join("\n");
 }
 
 function buildExecutionLogic(hasDraw, hasSetup, hasShapes, envDeps) {
-  var expr = [getFrameCachePreludeLib()];
-
-  if (hasDraw && hasSetup) {
-    return _compactTruthy(expr.concat([
-      getPreloadRunLib(" or timeline rewind"),
-      getSetupLib("// Run setup on first execution or timeline rewind"),
-      getDrawLoopLib(hasShapes, envDeps)
-    ]));
-  } else if (hasDraw) {
-    return _compactTruthy(expr.concat([
-      getPreloadRunLib(" or timeline rewind"),
-      getImplicitSetupCompleteLib(),
-      getDrawLoopLib(hasShapes, envDeps)
-    ]));
-  } else if (hasSetup) {
-    return _compactTruthy(expr.concat([
-      getPreloadRunLib(""),
-      getSetupLib("// Run setup on first execution", hasShapes),
-      getFrameCacheUpdateLib("// Update cached frame even without draw")
-    ]));
+  var expr = ["if (__user__.preload) __user__.preload();"];
+  if (hasSetup) {
+    expr.push(
+      "_setMomentumRenderTargets('setup');",
+      "__user__.setup();",
+      "_refreshMergedRenderState();"
+    );
   }
-
-  return _compactTruthy(expr.concat([
-    getFrameCacheUpdateLib("// No user code; only update cached frame")
-  ]));
+  expr.push("_ctx._setupDone = true; __momentumPhase = 'idle';");
+  if (hasDraw) expr.push(getDrawLoopLib(hasShapes, envDeps));
+  expr.push("_ctx._lastComputedFrame = __momentumTargetFrame;");
+  return expr;
 }
 
 // Context serialization.

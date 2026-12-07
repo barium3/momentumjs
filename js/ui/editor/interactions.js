@@ -26,6 +26,7 @@ window.momentumEditorInteractions = (function () {
     let currentInputArea = null;
     let inputAreaWasReadOnly = false;
     let lastHandledShortcut = null;
+    const handledEvents = new WeakSet();
     let lastNativeSelectAllFallbackTs = 0;
 
     function triggerEditorSelectAll(source) {
@@ -174,22 +175,27 @@ window.momentumEditorInteractions = (function () {
     }
 
     function rememberHandledShortcut(event) {
+      handledEvents.add(event);
       lastHandledShortcut = {
         signature: getShortcutSignature(event),
+        channels: new Set([event.cepForwarded ? "cep" : "dom"]),
         ts: Date.now(),
       };
     }
 
-    function wasRecentlyHandled(event, windowMs) {
-      if (!lastHandledShortcut) {
-        return false;
+    function wasRecentlyHandled(event) {
+      if (handledEvents.has(event)) return true;
+      const channel = event.cepForwarded ? "cep" : "dom";
+      // Pair the DOM event with its CEP echo, never debounce real repeated keys.
+      if (lastHandledShortcut &&
+          lastHandledShortcut.signature === getShortcutSignature(event) &&
+          !lastHandledShortcut.channels.has(channel) &&
+          Date.now() - lastHandledShortcut.ts <= 80) {
+        lastHandledShortcut.channels.add(channel);
+        handledEvents.add(event);
+        return true;
       }
-
-      const maxAge = typeof windowMs === "number" ? windowMs : 80;
-      return (
-        lastHandledShortcut.signature === getShortcutSignature(event) &&
-        Date.now() - lastHandledShortcut.ts <= maxAge
-      );
+      return false;
     }
 
     function markCommentInputSuppressed() {
@@ -538,10 +544,6 @@ window.momentumEditorInteractions = (function () {
     }
 
     function handleHistoryShortcut(event) {
-      if (wasRecentlyHandled(event)) {
-        return true;
-      }
-
       if (!isEditorFocused()) {
         return false;
       }
@@ -575,10 +577,6 @@ window.momentumEditorInteractions = (function () {
     }
 
     function handleRunShortcut(event) {
-      if (wasRecentlyHandled(event)) {
-        return true;
-      }
-
       if (!isRunShortcut(event)) {
         return false;
       }
@@ -602,10 +600,6 @@ window.momentumEditorInteractions = (function () {
     }
 
     function handleSelectAllShortcut(event, source) {
-      if (wasRecentlyHandled(event)) {
-        return true;
-      }
-
       if (!isSelectAllShortcut(event) || !isEditorFocused()) {
         return false;
       }
@@ -759,10 +753,6 @@ window.momentumEditorInteractions = (function () {
     }
 
     function handleCommentToggleShortcut(event) {
-      if (wasRecentlyHandled(event)) {
-        return true;
-      }
-
       if (!isCommentToggleShortcut(event) || !isEditorFocused()) {
         return false;
       }
@@ -779,6 +769,11 @@ window.momentumEditorInteractions = (function () {
     }
 
     function handleShortcutEvent(event, selectAllSource) {
+      if (wasRecentlyHandled(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return true;
+      }
       rememberCommandModifier(event);
       return handleCommentToggleShortcut(event) ||
         handleSelectAllShortcut(event, selectAllSource) ||
@@ -789,6 +784,7 @@ window.momentumEditorInteractions = (function () {
     function createCepShortcutEvent(detail) {
       return {
         ...detail,
+        cepForwarded: true,
         preventDefault() {},
         stopPropagation() {},
       };

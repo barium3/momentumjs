@@ -32,38 +32,24 @@ function Test-Administrator {
   )
 }
 
-function Invoke-ElevatedUninstaller {
-  $scriptArgument = '"' + $PSCommandPath + '"'
-  $arguments = @(
-    '-NoProfile',
-    '-ExecutionPolicy', 'Bypass',
-    '-File', $scriptArgument,
-    '-Elevated'
-  )
-  if ($RemoveUserData) {
-    $arguments += '-RemoveUserData'
-  }
-  $process = Start-Process `
-    -FilePath 'powershell.exe' `
-    -Verb RunAs `
-    -ArgumentList $arguments `
-    -Wait `
-    -PassThru
-  exit $process.ExitCode
-}
-
-if (!(Test-Administrator)) {
-  if ($AutoElevate -and !$Elevated) {
-    Invoke-ElevatedUninstaller
-  }
-  throw (
-    'Momentum removes its native effect from Program Files. ' +
-    'Run this script from an elevated PowerShell session or use uninstall.cmd.'
-  )
-}
-
 if (Get-Process AfterFX -ErrorAction SilentlyContinue) {
   throw 'After Effects is running. Close it before removing Momentum.'
+}
+
+if (Test-Administrator) {
+  if (Test-Path -LiteralPath $PluginDirectory) {
+    Remove-Item -LiteralPath $PluginDirectory -Recurse -Force
+    Write-Host "Removed: $PluginDirectory"
+  }
+  if ($Elevated) { return }
+} elseif ($AutoElevate -and !$Elevated) {
+  $pluginPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PluginDirectory)
+  $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'),
+    '-Elevated', '-PluginDirectory', ('"' + ($pluginPath -replace '(\\+)$', '$1$1') + '"'))
+  $process = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $arguments -Wait -PassThru
+  if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+} else {
+  throw 'Use uninstall.cmd or run the uninstaller from an elevated PowerShell session.'
 }
 
 if (Test-Path $CepDirectory) {
@@ -84,10 +70,6 @@ if (Test-Path $UninstallerDirectory) {
   Write-Host "Removed: $UninstallerDirectory"
 }
 
-if (Test-Path $PluginDirectory) {
-  Remove-Item -Recurse -Force $PluginDirectory
-  Write-Host "Removed: $PluginDirectory"
-}
 if (Test-Path $RuntimeDirectory) {
   Remove-Item -Recurse -Force $RuntimeDirectory
   Write-Host "Removed: $RuntimeDirectory"

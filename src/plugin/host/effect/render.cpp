@@ -1,4 +1,5 @@
 #include "host/effect/render.h"
+#include "controllers/getter_native.h"
 
 #include "host/code/snapshot.h"
 #include "host/code/timeline.h"
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <functional>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <sstream>
@@ -49,6 +51,10 @@ struct RenderInvocationInfo {
   double controllerTimelineMs = 0.0;
   double dependencyMixMs = 0.0;
   double preRenderTotalMs = 0.0;
+  // Getter evaluation may synchronously ask AE for CPU pixels. Finish it
+  // before SMART_RENDER_GPU, where AE can already own the GPU device lock.
+  std::shared_ptr<const bitmap::BitmapFramePlan> preparedGetterPlan;
+  std::vector<NativeGetterRequest> nativeGetterRequests;
   A_long canvasLeft = 0;
   A_long canvasTop = 0;
   A_long canvasWidth = 0;
@@ -245,14 +251,14 @@ PF_Err PreRender(
       )) {
     runtime_internal::AppendEffectRuntimeDiagnostic(
       input,
-      "prerender-document-failed",
+      documentError == "render-cancelled" ? "prerender-cancelled" : "prerender-document-failed",
       0,
       static_cast<PF_ParamIndex>(-1),
       -1,
       documentError
     );
     DisposeRenderInvocationInfo(info);
-    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+    return documentError == "render-cancelled" ? PF_Interrupt_CANCEL : PF_Err_INTERNAL_STRUCT_DAMAGED;
   }
   info->documentPrepareMs =
     ElapsedMilliseconds(documentStarted);
@@ -269,14 +275,14 @@ PF_Err PreRender(
       )) {
     runtime_internal::AppendEffectRuntimeDiagnostic(
       input,
-      "prerender-controller-timeline-failed",
+      documentError == "render-cancelled" ? "prerender-cancelled" : "prerender-controller-timeline-failed",
       0,
       static_cast<PF_ParamIndex>(-1),
       -1,
       documentError
     );
     DisposeRenderInvocationInfo(info);
-    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+    return documentError == "render-cancelled" ? PF_Interrupt_CANCEL : PF_Err_INTERNAL_STRUCT_DAMAGED;
   }
   info->controllerTimelineMs =
     ElapsedMilliseconds(controllerStarted);
@@ -382,12 +388,54 @@ PF_Err PreRender(
   info->tileRight = extra->output->result_rect.right;
   info->tileBottom = extra->output->result_rect.bottom;
 
+  const bool hasPixelGetter = std::any_of(
+    info->document.controllerSlots.begin(), info->document.controllerSlots.end(),
+    [](const RuntimeControllerSlotSpec& slot) {
+      return slot.kind == RuntimeControllerSlotKind::kPixelGetter;
+    });
+  if (hasPixelGetter) {
+    const PF_Err nativeError=PrepareNativeGetterRequests(input,extra,
+      info->document,info->runtimeKey,&info->nativeGetterRequests);
+    if(nativeError){DisposeRenderInvocationInfo(info);return nativeError;}
+  }
+  if (hasPixelGetter && info->nativeGetterRequests.empty()) {
+    PF_LayerDef surface{};
+    surface.width = std::max<A_long>(1, info->canvasWidth);
+    surface.height = std::max<A_long>(1, info->canvasHeight);
+    auto plan = std::make_shared<bitmap::BitmapFramePlan>();
+    const auto planStarted = std::chrono::steady_clock::now();
+    const bool ready = BuildBitmapFramePlanAtCurrentTime(
+      input, info->runtimeKey, info->renderCacheKey, &surface, plan.get(), &documentError,
+      BitmapPlanningPhase::kPreRender);
+    const bool cancelled = documentError == "render-cancelled" ||
+      documentError == "pixel-getter-render-busy" ||
+      !IsCurrentControllerRenderRequest(*info) || !IsLatestControllerInteraction(*info);
+    if (!ready || cancelled) {
+      runtime_internal::AppendEffectRuntimeDiagnostic(input,
+        cancelled ? "getter-plan-cancelled" : "getter-plan-failed", 0, -1,
+        info->controllerTimelineTargetFrame,
+        "reason=" + documentError +
+          " requestCurrent=" + std::to_string(IsCurrentControllerRenderRequest(*info)) +
+          " interactionCurrent=" + std::to_string(IsLatestControllerInteraction(*info)));
+      DisposeRenderInvocationInfo(info);
+      return cancelled ? PF_Interrupt_CANCEL : PF_Err_INTERNAL_STRUCT_DAMAGED;
+    }
+    info->preparedGetterPlan = std::move(plan);
+    static std::atomic<unsigned> initialPlanLogs{0};
+    const double planMs = ElapsedMilliseconds(planStarted);
+    const char* planEvent = initialPlanLogs.fetch_add(1, std::memory_order_relaxed) < 3
+      ? "getter-plan-prepared" : (planMs >= 100.0 ? "getter-plan-slow" : "render-timing");
+    runtime_internal::AppendEffectRuntimeDiagnostic(input, planEvent, 0, -1,
+      info->controllerTimelineTargetFrame,
+      "phase=pre-render durationMs=" + std::to_string(ElapsedMilliseconds(planStarted)));
+  }
+
   extra->output->pre_render_data = info;
   extra->output->delete_pre_render_data_func =
     DisposeRenderInvocationInfo;
 
   const bool gpuAvailable = bitmap::gpu::Available(extra->input->what_gpu);
-  if (gpuAvailable) {
+  if (gpuAvailable && info->nativeGetterRequests.empty()) {
     extra->output->flags |=
       PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
   }
@@ -1255,19 +1303,20 @@ PF_Err RenderCurrentSketchToCpuWorld(
     return !IsCurrentControllerRenderRequest(invocation) ||
       !IsLatestControllerInteraction(invocation);
   };
-  bitmap::BitmapFramePlan framePlan;
-  if (!BuildBitmapCpuFramePlanAtCurrentTime(
+  bitmap::BitmapFramePlan builtPlan;
+  if (!invocation.preparedGetterPlan && !BuildBitmapCpuFramePlanAtCurrentTime(
         input,
         invocation.runtimeKey,
         invocation.renderCacheKey,
         &sceneSurface,
         shouldCancel,
-        &framePlan,
+        &builtPlan,
         &errorMessage
       )) {
     runtime_internal::AppendEffectRuntimeDiagnostic(
       input,
-      errorMessage == "render-cancelled"
+      errorMessage == "render-cancelled" ||
+        errorMessage == "pixel-getter-render-busy"
         ? "cpu-render-cancelled"
         : "cpu-frame-plan-failed",
       0,
@@ -1275,10 +1324,13 @@ PF_Err RenderCurrentSketchToCpuWorld(
       invocation.controllerTimelineTargetFrame,
       errorMessage
     );
-    return errorMessage == "render-cancelled"
+    return errorMessage == "render-cancelled" ||
+        errorMessage == "pixel-getter-render-busy"
       ? PF_Interrupt_CANCEL
       : PF_Err_INTERNAL_STRUCT_DAMAGED;
   }
+
+  const auto& framePlan = invocation.preparedGetterPlan ? *invocation.preparedGetterPlan : builtPlan;
 
   std::vector<PF_Pixel> raster;
   if (!bitmap::cpu::Render(
@@ -1385,6 +1437,27 @@ PF_Err SmartRender(
     return PF_Interrupt_CANCEL;
   }
 
+  // Native source pixels are available only after AE resolves the declared
+  // SmartFX dependencies. Keep this first route CPU-only to avoid holding a
+  // GPU device lock while JavaScript may read another AEGP source.
+  NativeGetterScope nativeScope(input,extra,info->nativeGetterRequests);
+  if(nativeScope.error())return nativeScope.error();
+  RenderInvocationInfo nativeInvocation;
+  if(!info->nativeGetterRequests.empty()) {
+    if(useGpu)return PF_Err_BAD_CALLBACK_PARAM;
+    nativeInvocation=*info;
+    info=&nativeInvocation;
+    PF_LayerDef surface{};surface.width=info->canvasWidth;surface.height=info->canvasHeight;
+    auto plan=std::make_shared<bitmap::BitmapFramePlan>();std::string message;
+    if(!BuildBitmapFramePlanAtCurrentTime(input,info->runtimeKey,info->renderCacheKey,
+        &surface,plan.get(),&message,BitmapPlanningPhase::kPreRender)) {
+      runtime_internal::AppendEffectRuntimeDiagnostic(input,"getter-plan-failed",0,-1,-1,message);
+      if(nativeScope.error())return nativeScope.error();
+      return message=="render-cancelled" ? PF_Interrupt_CANCEL : PF_Err_INTERNAL_STRUCT_DAMAGED;
+    }
+    info->preparedGetterPlan=std::move(plan);
+  }
+
   PF_EffectWorld* outputWorld = NULL;
   PF_Err error = extra->cb->checkout_output(
     input->effect_ref,
@@ -1420,6 +1493,14 @@ PF_Err SmartRender(
       pixelFormat
     );
     const double cpuMs = ElapsedMilliseconds(cpuStarted);
+    if (info->preparedGetterPlan && error == PF_Err_NONE) {
+      static std::atomic<unsigned> completed{0};
+      const unsigned count = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (count <= 8 || count % 60 == 0)
+        runtime_internal::AppendEffectRuntimeDiagnostic(input, "getter-frame-executed", 0, -1,
+          info->controllerTimelineTargetFrame, "backend=cpu count=" + std::to_string(count) +
+            " current=" + std::to_string(IsCurrentControllerRenderRequest(*info)));
+    }
     if (error == PF_Err_NONE &&
         (!IsCurrentControllerRenderRequest(*info) ||
          !IsLatestControllerInteraction(*info))) {
@@ -1429,7 +1510,7 @@ PF_Err SmartRender(
       input,
       error == PF_Err_NONE
         ? "cpu-render-complete"
-        : "smart-render-failed",
+        : (error == PF_Interrupt_CANCEL ? "cpu-render-cancelled" : "smart-render-failed"),
       0,
       static_cast<PF_ParamIndex>(-1),
       -1,
@@ -1464,7 +1545,8 @@ PF_Err SmartRender(
   std::string errorMessage;
   bitmap::BitmapFramePlan framePlan;
   const auto planStarted = std::chrono::steady_clock::now();
-  const bool planReady = BuildBitmapFramePlanAtCurrentTime(
+  if (info->preparedGetterPlan) framePlan = *info->preparedGetterPlan;
+  const bool planReady = info->preparedGetterPlan || BuildBitmapFramePlanAtCurrentTime(
     input,
     info->runtimeKey,
     info->renderCacheKey,
@@ -1474,6 +1556,15 @@ PF_Err SmartRender(
   );
   const double planMs = ElapsedMilliseconds(planStarted);
   if (!planReady) {
+    if (errorMessage == "render-cancelled") return PF_Interrupt_CANCEL;
+    if (errorMessage == "pixel-getter-render-busy") {
+      runtime_internal::AppendEffectRuntimeDiagnostic(
+        input, "getter-render-contention", 0,
+        static_cast<PF_ParamIndex>(-1), -1,
+        "Concurrent bitmap render skipped while a pixel getter checks out its AE source."
+      );
+      return PF_Interrupt_CANCEL;
+    }
     runtime_internal::AppendEffectRuntimeDiagnostic(
       input,
       "bitmap-frame-plan-failed",
@@ -1558,6 +1649,16 @@ PF_Err SmartRender(
     &errorMessage
   );
   const double gpuMs = ElapsedMilliseconds(gpuStarted);
+  if (info->preparedGetterPlan && error == PF_Err_NONE) {
+    static std::atomic<unsigned> completed{0};
+    const unsigned count = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 8 || count % 60 == 0) {
+      runtime_internal::AppendEffectRuntimeDiagnostic(input, "getter-frame-executed", 0, -1,
+        framePlan.targetFrame, "backend=gpu count=" + std::to_string(count) +
+          " current=" + std::to_string(IsCurrentControllerRenderRequest(*info)) +
+          " output=" + std::to_string(outputWorld->width) + "x" + std::to_string(outputWorld->height));
+    }
+  }
   if (error == PF_Err_NONE &&
       !IsCurrentControllerRenderRequest(*info)) {
     return PF_Interrupt_CANCEL;
@@ -1700,13 +1801,16 @@ PF_Err Render(
       )) {
     runtime_internal::AppendEffectRuntimeDiagnostic(
       input,
-      "legacy-render-failed",
+      errorMessage == "pixel-getter-render-busy" || errorMessage == "render-cancelled"
+        ? "legacy-render-cancelled" : "legacy-render-failed",
       0,
       static_cast<PF_ParamIndex>(-1),
       -1,
       "plan: " + errorMessage
     );
-    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+    return errorMessage == "pixel-getter-render-busy" || errorMessage == "render-cancelled"
+      ? PF_Interrupt_CANCEL
+      : PF_Err_INTERNAL_STRUCT_DAMAGED;
   }
 
   std::vector<PF_Pixel> raster;

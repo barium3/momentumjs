@@ -298,6 +298,9 @@ window.momentumEditorSurface = (function () {
             validationDelay: settings.validationDelay,
           });
       const disposables = [];
+      if (autocomplete && window.momentumPropertyTree) {
+        disposables.push(window.momentumPropertyTree.attach(editor));
+      }
       let initialValidationTimer = null;
       let layoutFrame = 0;
       let resizeObserver = null;

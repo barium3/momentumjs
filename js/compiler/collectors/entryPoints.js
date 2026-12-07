@@ -1,6 +1,8 @@
 window.compilerEntryPointsPass = (function () {
   function findEntry(program, code, name) {
     if (!program || !Array.isArray(program.body)) return null;
+    var functionEntry = null;
+    var variableEntry = null;
 
     for (var i = 0; i < program.body.length; i++) {
       var node = program.body[i];
@@ -11,7 +13,7 @@ window.compilerEntryPointsPass = (function () {
         node.id &&
         node.id.name === name
       ) {
-        return createFunctionEntry(node, code, name, "function");
+        functionEntry = createFunctionEntry(node, code, name, "function");
       }
 
       if (node && node.type === "VariableDeclaration") {
@@ -24,13 +26,15 @@ window.compilerEntryPointsPass = (function () {
             decl.id.name === name &&
             window.compilerAst.isFunctionLike(decl.init)
           ) {
-            return createVariableEntry(node, decl, code, name);
+            variableEntry = createVariableEntry(node, decl, code, name);
           }
         }
       }
     }
 
-    return null;
+    // Function declarations are hoisted: the last declaration wins. A
+    // function-valued variable initializer runs afterwards and overrides it.
+    return variableEntry || functionEntry;
   }
 
   function createFunctionEntry(node, code, name, kind) {

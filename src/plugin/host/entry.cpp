@@ -1,3 +1,4 @@
+#include "controllers/getter_binding.h"
 #include "host/effect/code_editor.h"
 #include "host/effect/events.h"
 #include "host/effect/parameters.h"
@@ -17,6 +18,8 @@
 #include <cstdint>
 #include <sstream>
 
+
+
 namespace momentum {
 
 namespace {
@@ -32,6 +35,7 @@ constexpr PF_OutFlags kMomentumBaseOutFlags =
 
 constexpr PF_OutFlags2 kMomentumBaseOutFlags2 =
   PF_OutFlag2_SUPPORTS_QUERY_DYNAMIC_FLAGS |
+  PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG |
   PF_OutFlag2_FLOAT_COLOR_AWARE |
   PF_OutFlag2_SUPPORTS_SMART_RENDER |
   PF_OutFlag2_AUTOMATIC_WIDE_TIME_INPUT |
@@ -95,6 +99,8 @@ PF_Err GlobalSetup(PF_InData* input, PF_OutData* output) {
   ApplyMomentumOutFlags(output);
   AEGP_PluginID pluginId = 0;
   (void)AcquireAegpPluginId(input, &pluginId);
+
+
   return PF_Err_NONE;
 }
 
@@ -235,7 +241,8 @@ void TraceCommandExit(
       << (outputData ? static_cast<unsigned long>(outputData->out_flags2) : 0);
     runtime_internal::AppendEffectRuntimeDiagnostic(
       input,
-      "command-exit",
+      error == PF_Interrupt_CANCEL ? "render-command-cancelled"
+        : (error != PF_Err_NONE ? "render-command-failed" : "command-exit"),
       -1,
       static_cast<PF_ParamIndex>(-1),
       -1,
@@ -319,6 +326,8 @@ PF_Err RouteCommand(
       );
     case PF_Cmd_ARBITRARY_CALLBACK: {
       auto* arbitrary = reinterpret_cast<PF_ArbParamsExtra*>(extra);
+      if (arbitrary && arbitrary->id >= kGetterParamDiskIdBase && arbitrary->id < kGetterParamDiskIdBase + kGetterSlotCount)
+        return HandleGetterArbitraryCallbacks(input, outputData, arbitrary);
       return arbitrary &&
           (arbitrary->id == kCodeSnapshotParamDiskId ||
            arbitrary->id == kDefaultCodeParamDiskId)
