@@ -171,6 +171,8 @@ even if `isBound()` is `true`; check `type()` or `info()` when needed.
 | `layer` | Layer reference | `{ layerId }`; AE ID, not layer index |
 | `mask` | Mask reference | `{ maskId }`; AE ID, not mask index |
 
+On hosts that do not supply a usable ID for an indexed group, Momentum follows its unique name within its parent. If that name changes or becomes ambiguous, select the property again in Effect Controls.
+
 Paths use local coordinates. Tangents are offsets from their vertices.
 Values include the result of any expression already applied in AE.
 

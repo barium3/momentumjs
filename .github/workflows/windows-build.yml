@@ -57,7 +57,7 @@ jobs:
 
           data = b"".join(base64.b64decode(os.environ[key], validate=True)
                           for key in sorted(os.environ) if key.startswith("AE_SDK_PART_"))
-          if hashlib.sha256(data).hexdigest() != "0d45176d7202fd39286c2fa91320b2753a6fbd19a2c1ed555113b22a6520fda2":
+          if hashlib.sha256(data).hexdigest() != "b26806d2b5bf2ca6c7e35c97389c53e4dc10adccdb236779652ed0cee80cb125":
               raise ValueError("Unexpected SDK build inputs")
           sdk = Path(os.environ["RUNNER_TEMP"]) / "ae-sdk"
           sdk.mkdir()
@@ -71,9 +71,9 @@ jobs:
           $cuda = Join-Path $env:RUNNER_TEMP cuda
           New-Item -ItemType Directory -Path $cuda | Out-Null
           $packages = @(
-            @('cuda_nvcc', '12.8.93', '9fdc70b4271ed9aad4d64cd7076a7d96ec36512d074b9995fe638de669197391'),
-            @('cuda_cudart', '12.8.90', '4a39058fd8519444a81cfc7ae055d136f48d1a31ffa41ae255b35b2edd61e13b'),
-            @('cuda_cccl', '12.8.90', 'bd8548fa1ae82f92910bebc3079e14bd58c5a92aa64596d46bd610a478cb39d7')
+            @('cuda_nvcc', '12.0.140', '410100486923612c1984e4b4d93b04c9d689f5aca9e93294f1d78e3af745746b'),
+            @('cuda_cudart', '12.0.146', 'f40f5ab0d3a566f30d865903f76b504a168a58adc11cf16e0c53f1c2cea4a588'),
+            @('cuda_cccl', '12.0.140', '4a660ecc7d6651f797279cb5aeeaef90defc33469b2015ef2a15375c7c56aeec')
           )
           foreach ($p in $packages) {
             $name, $version, $hash = $p
@@ -110,6 +110,10 @@ jobs:
         run: |
           cmd.exe /d /c "call `"$env:VS_DEV_CMD`" -no_logo -arch=x64 -host_arch=x64 && cmake --build --preset windows-release --parallel 4"
           if ($LASTEXITCODE) { throw 'Windows compilation failed.' }
+          $ptx = Get-Content -Raw build-windows-static/generated/kernels/momentum_bitmap.ptx
+          if ($ptx -notmatch '(?m)^\.version 8\.0\s*$' -or $ptx -notmatch '(?m)^\.target sm_52\s*$') {
+            throw 'Expected PTX 8.0 targeting sm_52 for CUDA 12.0 drivers.'
+          }
           # The hosted VM has no physical CUDA or OpenCL GPU.
           ctest --preset windows-release -E '^momentum_windows_(cuda_kernel_load|opencl_kernel_compile)$'
           if ($LASTEXITCODE) { throw 'Windows tests failed.' }

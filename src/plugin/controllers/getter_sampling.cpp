@@ -240,6 +240,55 @@ bool SourceContainsComp(Host& host, AEGP_ItemH item, AEGP_LayerH layer, AEGP_Com
   std::set<AEGP_CompH> visited;
   return ContainsComp(host,item,wanted,visited);
 }
+std::string TakeStreamName(PF_InData* input, AEGP_MemHandle handle) {
+  if (!handle) return {};
+  AEFX_SuiteScoper<AEGP_MemorySuite1> memory(input, kAEGPMemorySuite, kAEGPMemorySuiteVersion1, nullptr);
+  void* data = nullptr;
+  std::string name;
+  if (!memory->AEGP_LockMemHandle(handle, &data)) {
+    if (data) {
+      const auto* chars = static_cast<const A_UTF16Char*>(data);
+      auto str = JSStringCreateWithCharacters(reinterpret_cast<const JSChar*>(chars),
+        std::char_traits<A_UTF16Char>::length(chars));
+      name.resize(JSStringGetMaximumUTF8CStringSize(str));
+      auto bytes = JSStringGetUTF8CString(str, name.data(), name.size());
+      name.resize(bytes ? bytes - 1 : 0);
+      JSStringRelease(str);
+    }
+    memory->AEGP_UnlockMemHandle(handle);
+  }
+  memory->AEGP_FreeMemHandle(handle);
+  return name;
+}
+
+// Fixed leaves such as ADBE Vector Shape can all report stream ID zero.
+// Find the indexed group in its own parent before following the named leaf.
+AEGP_StreamRefH ResolveIndexedChild(Host& host, AEGP_StreamRefH parent, const GetterPathPart& part) {
+  A_long count = 0;
+  Check(host.dynamic->AEGP_GetNumStreamsInGroup(parent, &count));
+  StreamOwner match{host};
+  for (A_long i = 0; i < count; ++i) {
+    StreamOwner child{host};
+    Check(host.dynamic->AEGP_GetNewStreamRefByIndex(host.id, parent, i, &child.value));
+    char matchName[AEGP_MAX_STREAM_MATCH_NAME_SIZE]{};
+    Check(host.dynamic->AEGP_GetMatchName(child.value, matchName));
+    if (part.matchName != matchName) continue;
+    if (part.streamId) {
+      int32_t id = 0;
+      Check(host.stream->AEGP_GetUniqueStreamID(child.value, &id));
+      if (id != part.streamId) continue;
+    } else {
+      AEGP_MemHandle name = nullptr;
+      Check(host.stream->AEGP_GetStreamName(host.id, child.value, FALSE, &name));
+      if (part.name != TakeStreamName(host.input, name)) continue;
+    }
+    if (match.value) return nullptr;
+    std::swap(match.value, child.value);
+  }
+  auto result = match.value;
+  match.value = nullptr;
+  return result;
+}
 AEGP_StreamRefH FindPropertyId(Host& host, AEGP_StreamRefH parent, long wanted, int depth = 0) {
   if (depth > 64) return nullptr;
   int32_t id = 0;
@@ -257,27 +306,37 @@ AEGP_StreamRefH FindPropertyId(Host& host, AEGP_StreamRefH parent, long wanted, 
   }
   return nullptr;
 }
-AEGP_StreamRefH ResolveProperty(Host& host, AEGP_LayerH layer, const GetterBinding& binding) {
+AEGP_StreamRefH ResolveProperty(Host& host, AEGP_LayerH layer, const GetterBinding& binding,
+    std::vector<int32_t>* capturePathIds = nullptr) {
   if (!layer || binding.path.empty()) return nullptr;
   StreamOwner current{host}; Check(host.dynamic->AEGP_GetNewStreamRefForLayer(host.id,layer,&current.value));
   auto findById = [&]() -> AEGP_StreamRefH {
-    if (!binding.hasStreamId) return nullptr;
+    if (!binding.streamId) return nullptr;
     StreamOwner root{host};
     Check(host.dynamic->AEGP_GetNewStreamRefForLayer(host.id,layer,&root.value));
     return FindPropertyId(host,root.value,binding.streamId);
   };
   for (const auto& part : binding.path) {
     AEGP_StreamRefH next = nullptr;
-    A_Err error = part.indexed
-      ? host.dynamic->AEGP_GetNewStreamRefByIndex(host.id,current.value,part.index - 1,&next)
-      : host.dynamic->AEGP_GetNewStreamRefByMatchname(host.id,current.value,part.matchName.c_str(),&next);
+    A_Err error = A_Err_NONE;
+    if (!part.indexed)
+      error = host.dynamic->AEGP_GetNewStreamRefByMatchname(host.id,current.value,part.matchName.c_str(),&next);
+    else if (capturePathIds || binding.streamId)
+      error = host.dynamic->AEGP_GetNewStreamRefByIndex(host.id,current.value,part.index - 1,&next);
+    else
+      next = ResolveIndexedChild(host, current.value, part);
     if (error || !next) return findById();
     host.stream->AEGP_DisposeStream(current.value); current.value = next;
     char matchName[AEGP_MAX_STREAM_MATCH_NAME_SIZE] = {};
     Check(host.dynamic->AEGP_GetMatchName(current.value,matchName));
     if (part.matchName != matchName) return findById();
+    if (capturePathIds) {
+      int32_t id = 0;
+      if (part.indexed) Check(host.stream->AEGP_GetUniqueStreamID(current.value, &id));
+      capturePathIds->push_back(id);
+    }
   }
-  if (binding.hasStreamId) {
+  if (binding.streamId) {
     int32_t id = 0; Check(host.stream->AEGP_GetUniqueStreamID(current.value,&id));
     if (id != binding.streamId) return findById();
   }
@@ -359,32 +418,12 @@ bool ResolvePropertyGetterDisplay(PF_InData* input, GetterBinding& binding) {
     if (!Resolve(host, binding, &item, &comp, &layer)) return false;
     StreamOwner current{host, ResolveProperty(host, layer, binding)};
     if (!current.value) return false;
-    AEFX_SuiteScoper<AEGP_MemorySuite1> memory(input, kAEGPMemorySuite, kAEGPMemorySuiteVersion1, nullptr);
-    auto takeName = [&](AEGP_MemHandle handle) -> std::string {
-      if (!handle) return {};
-      void* data = nullptr;
-      std::string name;
-      if (!memory->AEGP_LockMemHandle(handle, &data)) {
-        if (data) {
-          const auto* chars = static_cast<const A_UTF16Char*>(data);
-          auto str = JSStringCreateWithCharacters(reinterpret_cast<const JSChar*>(chars),
-            std::char_traits<A_UTF16Char>::length(chars));
-          name.resize(JSStringGetMaximumUTF8CStringSize(str));
-          auto bytes = JSStringGetUTF8CString(str, name.data(), name.size());
-          name.resize(bytes ? bytes - 1 : 0);
-          JSStringRelease(str);
-        }
-        memory->AEGP_UnlockMemHandle(handle);
-      }
-      memory->AEGP_FreeMemHandle(handle);
-      return name;
-    };
     AEGP_MemHandle name = nullptr;
-    if (!host.item->AEGP_GetItemName(host.id, item, &name)) binding.compName = takeName(name);
+    if (!host.item->AEGP_GetItemName(host.id, item, &name)) binding.compName = TakeStreamName(input, name);
     AEGP_MemHandle layerName = nullptr, sourceName = nullptr;
     if (!host.layer->AEGP_GetLayerName(host.id, layer, &layerName, &sourceName)) {
-      auto label = takeName(layerName);
-      auto source = takeName(sourceName);
+      auto label = TakeStreamName(input, layerName);
+      auto source = TakeStreamName(input, sourceName);
       binding.layerName = label.empty() ? source : label;
     }
     A_long depth = 0;
@@ -397,7 +436,7 @@ bool ResolvePropertyGetterDisplay(PF_InData* input, GetterBinding& binding) {
       part.matchName = match;
       name = nullptr;
       Check(host.stream->AEGP_GetStreamName(host.id, current.value, FALSE, &name));
-      part.name = takeName(name);
+      part.name = TakeStreamName(input, name);
       StreamOwner parent{host};
       Check(host.dynamic->AEGP_GetNewParentStreamRef(host.id, current.value, &parent.value));
       AEGP_StreamGroupingType group{};
@@ -437,11 +476,23 @@ bool FinalizeGetterBinding(PF_InData* input, bool pixels, std::string* json, std
         if (part.matchName == "Momentum") throw std::runtime_error("A property getter cannot reference Momentum effects on its own layer.");
     }
     if (!pixels && !binding.path.empty()) {
-      StreamOwner property{host}; property.value = ResolveProperty(host,layer,binding);
+      std::vector<int32_t> pathIds;
+      StreamOwner property{host, ResolveProperty(host,layer,binding,&pathIds)};
       if (!property.value) throw std::runtime_error("The selected property no longer exists.");
       int32_t id = 0; Check(host.stream->AEGP_GetUniqueStreamID(property.value,&id));
-      // The SDK returns an opaque signed int32, with no positive-only
-      // restriction. A successful API call, not its sign, establishes validity.
+      if (id == 0) {
+        std::string ids;
+        for (std::size_t i = 0; i < pathIds.size(); ++i) {
+          if (i) ids += ',';
+          ids += std::to_string(pathIds[i]);
+          binding.path[i].streamId = pathIds[i];
+        }
+        StreamOwner check{host, ResolveProperty(host,layer,binding)};
+        if (!check.value) throw std::runtime_error(
+          "Cannot distinguish this property from a sibling. Give its group a unique name and select it again.");
+        json->pop_back();
+        *json += ",\"pathStreamIds\":[" + ids + "]}";
+      }
       runtime_internal::AppendEffectUiDiagnostic(input,"getter-property-id",
         "id="+std::to_string(id));
       json->pop_back(); *json += ",\"streamId\":" + std::to_string(id) + '}';

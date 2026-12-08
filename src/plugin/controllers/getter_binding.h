@@ -13,6 +13,7 @@ struct GetterPathPart {
   std::string matchName;
   std::string name;
   bool indexed = false;
+  int32_t streamId = 0; // Optional ID of this indexed ancestor in its parent.
 };
 struct GetterBinding {
   long compId = 0;

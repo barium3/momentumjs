@@ -164,6 +164,13 @@ int main() {
     GetterBinding invalid;
     assert(!ParseGetterBinding(std::string("{\"version\":1,\"compId\":12,\"streamId\":")+id+"}",&invalid));
   }
+  const std::string indexed = R"({"version":1,"compId":12,"streamId":0,"path":[{"index":1,"matchName":"ADBE Vector Shape - Group","name":"Target","indexed":true}])";
+  GetterBinding scoped;
+  assert(ParseGetterBinding(indexed + R"(,"pathStreamIds":[-9]})", &scoped));
+  assert(scoped.path.size() == 1 && scoped.path.front().streamId == -9);
+  assert(ParseGetterBinding(indexed + "}", &scoped) && scoped.path.front().streamId == 0);
+  assert(!ParseGetterBinding(indexed + R"(,"pathStreamIds":[]})", &scoped));
+  assert(!ParseGetterBinding(indexed + R"(,"pathStreamIds":[2147483648]})", &scoped));
   GetterBinding legacy;
   assert(ParseGetterBinding("{\"version\":1,\"compId\":12}",&legacy) && !legacy.hasStreamId);
   assert(legacy.relayLayerId == 0 && !legacy.NeedsPixelRelay());

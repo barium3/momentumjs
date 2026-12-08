@@ -107,6 +107,12 @@ bool ParseGetterBinding(const std::string& json, GetterBinding* binding) {
     if (JSValueIsArray(ctx, pathValue)) {
       auto path = JSValueToObject(ctx, pathValue, nullptr);
       long count = Number(ctx, Field(ctx, path, "length"));
+      auto idsValue = Field(ctx, object, "pathStreamIds");
+      JSObjectRef ids = nullptr;
+      if (!JSValueIsUndefined(ctx, idsValue)) {
+        if (JSValueIsArray(ctx, idsValue)) ids = JSValueToObject(ctx, idsValue, nullptr);
+        ok = ok && ids && Number(ctx, Field(ctx, ids, "length")) == count;
+      }
       if (count > 64) ok = false;
       for (long i = 0; ok && i < count; ++i) {
         auto partValue = JSObjectGetPropertyAtIndex(ctx, path, static_cast<unsigned>(i), nullptr);
@@ -118,6 +124,13 @@ bool ParseGetterBinding(const std::string& json, GetterBinding* binding) {
         entry.name = String(ctx, Field(ctx, part, "name"));
         entry.indexed = JSValueToBoolean(ctx, Field(ctx, part, "indexed"));
         ok = entry.index > 0 && !entry.matchName.empty();
+        if (ids) {
+          auto value = JSObjectGetPropertyAtIndex(ctx, ids, static_cast<unsigned>(i), nullptr);
+          double id = JSValueToNumber(ctx, value, nullptr);
+          ok = ok && JSValueIsNumber(ctx, value) && std::isfinite(id) &&
+            std::floor(id) == id && id >= INT32_MIN && id <= INT32_MAX;
+          if (ok) entry.streamId = static_cast<int32_t>(id);
+        }
         binding->path.push_back(entry);
       }
     }
